@@ -672,21 +672,134 @@
   }
 
   /* ============================================================
-     Persistência em nuvem (Supabase) — quando configurado (veja o
-     README), cada usuário faz login e só enxerga os próprios
-     dados, protegidos por Row Level Security no banco. Sem
-     configuração (ex.: pré-visualização do artefato), o sistema
-     cai automaticamente no modo local abaixo.
+     Persistência em nuvem (Firebase) — quando configurado em
+     config.js (veja o README), cada usuário entra com e-mail e senha
+     e só enxerga os próprios dados: as regras do Firestore
+     (firestore.rules) só liberam leitura e gravação dentro de
+     usuarios/<id do usuário>. Sem configuração, o sistema cai
+     automaticamente no modo local (IndexedDB) abaixo.
+
+     Organização no Firestore:
+     - usuarios/{uid}/dados/{chave}      → uma "fatia" do STATE (pastores,
+       reunioes, config…), guardada como texto JSON. Fatias grandes são
+       divididas em {chave}__p1, {chave}__p2… (limite de 1 MiB por documento).
+     - usuarios/{uid}/arquivos/{id}      → anexo ou fonte: nome, tipo, tamanho
+       usuarios/{uid}/arquivos/{id}/partes/{000,001…} → o conteúdo, em
+       pedaços de até 700 KB (o Cloud Storage exige plano pago).
      ============================================================ */
-  const SUPA_URL = window.SECEX_SUPABASE_URL || "";
-  const SUPA_KEY = window.SECEX_SUPABASE_ANON_KEY || "";
-  const CLOUD_ATIVO = !!(SUPA_URL && SUPA_KEY && window.supabase);
-  const supa = CLOUD_ATIVO ? window.supabase.createClient(SUPA_URL, SUPA_KEY) : null;
-  let CURRENT_USER = null;
+  const FB_CFG = window.SECEX_FIREBASE_CONFIG || null;
+  const CLOUD_ATIVO = !!(FB_CFG && FB_CFG.apiKey && FB_CFG.projectId && window.firebase && window.firebase.firestore);
+  let CURRENT_USER = null; // { id, email }
+
+  const nuvem = (() => {
+    if (!CLOUD_ATIVO) return null;
+    const app = window.firebase.initializeApp(FB_CFG);
+    const auth = app.auth();
+    const db = app.firestore();
+    const FATIA_CHARS = 300000;   // 300 mil caracteres ≤ ~900 KB mesmo com acentos
+    const PARTE_BYTES = 700 * 1024;
+    const partesAnteriores = {};  // chave → nº de partes da última gravação
+    const raiz = () => db.collection("usuarios").doc(CURRENT_USER.id);
+
+    const ERROS = {
+      "auth/invalid-credential": "E-mail ou senha incorretos.",
+      "auth/wrong-password": "E-mail ou senha incorretos.",
+      "auth/user-not-found": "E-mail ou senha incorretos.",
+      "auth/invalid-email": "E-mail inválido.",
+      "auth/email-already-in-use": "Já existe uma conta com este e-mail. Use \"Já tenho conta\" para entrar.",
+      "auth/weak-password": "Senha fraca: use pelo menos 8 caracteres.",
+      "auth/too-many-requests": "Muitas tentativas seguidas. Aguarde alguns minutos e tente de novo.",
+      "auth/network-request-failed": "Sem conexão com o servidor. Verifique a internet.",
+      "auth/user-disabled": "Esta conta foi desativada.",
+    };
+    const traduzir = e => ERROS[e && e.code] || "Não foi possível concluir agora. Tente novamente.";
+
+    return {
+      aoMudarSessao(cb){ auth.onAuthStateChanged(u => cb(u ? { id: u.uid, email: u.email } : null)); },
+      async entrar(email, senha){
+        try{ await auth.signInWithEmailAndPassword(email, senha); return null; }
+        catch(e){ return traduzir(e); }
+      },
+      async criarConta(email, senha){
+        try{
+          const cred = await auth.createUserWithEmailAndPassword(email, senha);
+          try{ await cred.user.sendEmailVerification(); }catch(e){ /* segue sem o e-mail de confirmação */ }
+          return null;
+        }catch(e){ return traduzir(e); }
+      },
+      async redefinirSenha(email){
+        try{ await auth.sendPasswordResetEmail(email); return null; }
+        catch(e){ return e && e.code === "auth/user-not-found" ? null : traduzir(e); }
+      },
+      async sair(){ await auth.signOut(); },
+
+      /* Lê todas as fatias do usuário de uma vez e remonta as divididas. */
+      async carregarFatias(){
+        const snap = await raiz().collection("dados").get();
+        const docs = {};
+        snap.forEach(d => { docs[d.id] = d.data(); });
+        const out = {};
+        Object.keys(docs).filter(id => !id.includes("__p")).forEach(chave => {
+          const principal = docs[chave];
+          const n = principal.partes || 1;
+          let json = principal.json || "";
+          for (let i = 1; i < n; i++) json += (docs[`${chave}__p${i}`] || {}).json || "";
+          partesAnteriores[chave] = n;
+          try{ out[chave] = JSON.parse(json); }catch(e){ console.warn("Fatia ilegível", chave, e); }
+        });
+        return out;
+      },
+      /* Grava uma fatia (só ela). O conteúdo dos anexos nunca vai aqui —
+         só nome, tamanho e o id do arquivo. */
+      async gravarFatia(chave, valor){
+        const json = JSON.stringify(valor === undefined ? null : valor, (k, v) => k === "arquivo" ? undefined : v);
+        const pedacos = [];
+        for (let i = 0; i < json.length || i === 0; i += FATIA_CHARS) pedacos.push(json.slice(i, i + FATIA_CHARS));
+        const col = raiz().collection("dados");
+        const lote = db.batch();
+        const agora = new Date().toISOString();
+        lote.set(col.doc(chave), { json: pedacos[0], partes: pedacos.length, atualizadoEm: agora });
+        for (let i = 1; i < pedacos.length; i++) lote.set(col.doc(`${chave}__p${i}`), { json: pedacos[i] });
+        for (let i = pedacos.length; i < (partesAnteriores[chave] || 1); i++) lote.delete(col.doc(`${chave}__p${i}`));
+        await lote.commit();
+        partesAnteriores[chave] = pedacos.length;
+      },
+
+      async guardarArquivo(id, nome, blob){
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        const ref = raiz().collection("arquivos").doc(id);
+        const total = Math.max(1, Math.ceil(bytes.length / PARTE_BYTES));
+        for (let i = 0; i < total; i++){
+          const parte = bytes.subarray(i * PARTE_BYTES, (i + 1) * PARTE_BYTES);
+          await ref.collection("partes").doc(String(i).padStart(3, "0")).set({ dados: window.firebase.firestore.Blob.fromUint8Array(parte) });
+        }
+        await ref.set({ nome: nome || "", tipo: blob.type || "application/octet-stream", tamanho: bytes.length, partes: total, criadoEm: new Date().toISOString() });
+      },
+      async obterArquivo(id){
+        const ref = raiz().collection("arquivos").doc(id);
+        const meta = await ref.get();
+        if (!meta.exists) return null;
+        const info = meta.data();
+        const snap = await ref.collection("partes").get();
+        const partes = [];
+        snap.forEach(d => partes.push({ n: d.id, dados: d.data().dados.toUint8Array() }));
+        partes.sort((a, b) => a.n.localeCompare(b.n));
+        return new Blob(partes.map(p => p.dados), { type: info.tipo || "application/octet-stream" });
+      },
+      async apagarArquivo(id){
+        const ref = raiz().collection("arquivos").doc(id);
+        const snap = await ref.collection("partes").get();
+        const lote = db.batch();
+        snap.forEach(d => lote.delete(d.ref));
+        lote.delete(ref);
+        await lote.commit();
+      },
+    };
+  })();
 
   /* ============================================================
      Persistência local (IndexedDB — privada deste navegador).
-     Usada quando o Supabase não está configurado.
+     Usada quando o Firebase não está configurado.
      ============================================================ */
   const DB_NAME = "secex-db", DB_VERSION = 1, STORE = "kv";
   let dbPromise = null;
@@ -730,10 +843,8 @@
   /* ============================================================
      Dados iniciais
      ============================================================ */
-  // Toda conta nova começa vazia: os dados reais do presbitério (pastores,
-  // igrejas, documentos históricos, etc.) são carregados pelo script
-  // import_inicial.sql direto no banco de dados (Supabase) — veja o
-  // README.md — e não ficam mais fixos aqui no código.
+  // Toda conta nova começa vazia: os dados reais do presbitério entram
+  // pelo cadastro normal ou por "Importar backup" (Configurações gerais).
   const DEFAULTS = {
     pastores: [],
     igrejas: [],
@@ -755,23 +866,23 @@
 
   const STATE = {};
   let STORE_READY = false;
+  /* Se a leitura da nuvem falhar, o sistema abre vazio — e qualquer
+     gravação apagaria os dados reais. Neste caso nada é gravado até
+     recarregar a página com sucesso. */
+  let CARGA_FALHOU = false;
 
   async function loadAll(){
     let legadoDocumentos;
     if (CLOUD_ATIVO){
-      const { data: row, error } = await supa
-        .from("secex_data")
-        .select("data")
-        .eq("user_id", CURRENT_USER.id)
-        .maybeSingle();
-      if (error) console.warn("Falha ao carregar dados da nuvem", error);
-      const saved = (row && row.data) || {};
+      let saved = {};
+      try{ saved = await nuvem.carregarFatias(); }
+      catch(e){
+        console.warn("Falha ao carregar dados da nuvem", e);
+        CARGA_FALHOU = true; // não grava nada por cima enquanto não carregar
+      }
       for (const key of Object.keys(DEFAULTS)){
         STATE[key] = saved[key] !== undefined ? saved[key] : DEFAULTS[key];
       }
-      legadoDocumentos = saved.documentos;
-      if (migrarDocumentosAntigos(legadoDocumentos)) await persistState();
-      else if (!row) await persistState(); // primeiro acesso deste usuário: grava o estado inicial
     } else {
       for (const key of Object.keys(DEFAULTS)){
         const v = await dbGet(key);
@@ -818,63 +929,136 @@
   }
 
   /* ============================================================
-     Arquivos dos anexos
-     - Modo nuvem: cada arquivo vai para o bucket privado "anexos" do
-       Supabase Storage, na pasta <id do usuário>/. As regras do bucket
-       (veja schema.sql) só deixam cada conta ler e apagar a própria
-       pasta. Nos dados fica apenas o caminho (anexo.storagePath).
+     Arquivos dos anexos (e da fonte da etiqueta)
+     - Modo nuvem: o conteúdo vai para o Firestore, em pedaços
+       (usuarios/{uid}/arquivos/{id}); nos dados fica só anexo.arquivoId.
      - Modo local: o arquivo (Blob) fica no IndexedDB junto com os dados.
      ============================================================ */
-  const ANEXOS_BUCKET = "anexos";
-  const ANEXO_MAX_BYTES = 25 * 1024 * 1024; // mesmo limite do bucket
+  const ANEXO_MAX_BYTES = 25 * 1024 * 1024;
   const _anexoCache = new Map();
 
   function anexoDisponivel(anexo){
-    return !!(anexo && (anexo.storagePath || anexo.arquivo instanceof Blob));
+    return !!(anexo && (anexo.arquivoId || anexo.arquivo instanceof Blob));
   }
 
   async function guardarArquivoAnexo(anexoId, nome, blob){
     if (!CLOUD_ATIVO) return { arquivo: blob };
-    const ext = ((/\.([a-z0-9]{1,8})$/i.exec(nome || "") || [])[1] || "bin").toLowerCase();
-    const caminho = `${CURRENT_USER.id}/${anexoId}.${ext}`;
-    const { error } = await supa.storage.from(ANEXOS_BUCKET).upload(caminho, blob, {
-      contentType: blob.type || "application/octet-stream", upsert: false,
-    });
-    if (error) throw error;
-    _anexoCache.set(caminho, blob);
-    return { storagePath: caminho };
+    const id = `${anexoId}-${uid()}`;
+    await nuvem.guardarArquivo(id, nome, blob);
+    _anexoCache.set(id, blob);
+    return { arquivoId: id };
   }
 
   async function obterArquivoAnexo(anexo){
     if (!anexo) return null;
     if (anexo.arquivo instanceof Blob) return anexo.arquivo;
-    if (!anexo.storagePath || !CLOUD_ATIVO) return null;
-    if (_anexoCache.has(anexo.storagePath)) return _anexoCache.get(anexo.storagePath);
-    const { data, error } = await supa.storage.from(ANEXOS_BUCKET).download(anexo.storagePath);
-    if (error) throw error;
-    _anexoCache.set(anexo.storagePath, data);
-    return data;
+    if (!anexo.arquivoId || !CLOUD_ATIVO) return null;
+    if (_anexoCache.has(anexo.arquivoId)) return _anexoCache.get(anexo.arquivoId);
+    const blob = await nuvem.obterArquivo(anexo.arquivoId);
+    if (blob) _anexoCache.set(anexo.arquivoId, blob);
+    return blob;
   }
 
   async function apagarArquivosAnexos(anexos){
-    const caminhos = (anexos || []).map(a => a && a.storagePath).filter(Boolean);
-    caminhos.forEach(c => _anexoCache.delete(c));
-    if (!CLOUD_ATIVO || caminhos.length === 0) return;
-    const { error } = await supa.storage.from(ANEXOS_BUCKET).remove(caminhos);
-    if (error) console.warn("Não foi possível apagar arquivo(s) do Storage", error);
+    const ids = (anexos || []).map(a => a && a.arquivoId).filter(Boolean);
+    ids.forEach(c => _anexoCache.delete(c));
+    if (!CLOUD_ATIVO) return;
+    for (const id of ids){
+      try{ await nuvem.apagarArquivo(id); }catch(e){ console.warn("Não foi possível apagar o arquivo da nuvem", id, e); }
+    }
   }
 
-  /* Grava o STATE inteiro em uma única linha do usuário logado (modo nuvem). */
-  async function persistState(){
-    if (!CLOUD_ATIVO || !CURRENT_USER) return false;
-    /* O conteúdo dos anexos nunca vai para esta linha (ele fica no
-       Supabase Storage); aqui só ficam nome, tamanho e caminho. */
-    const dados = JSON.parse(JSON.stringify(STATE, (k, v) => k === "arquivo" ? undefined : v));
-    const { error } = await supa
-      .from("secex_data")
-      .upsert({ user_id: CURRENT_USER.id, data: dados, updated_at: new Date().toISOString() });
-    if (error) console.warn("Falha ao salvar na nuvem", error);
-    return !error;
+  /* ============================================================
+     Backup completo (Configurações gerais → Exportar / Importar)
+     Um arquivo .json com todas as fatias do STATE e o conteúdo dos
+     anexos (e da fonte da etiqueta) em base64. Serve para migrar de
+     banco e como cópia de segurança guardada pelo próprio usuário.
+     ============================================================ */
+  const BACKUP_FORMATO = "secex-backup";
+  function base64ParaBlob(b64, tipo){
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: tipo || "application/octet-stream" });
+  }
+  /* Percorre um valor copiando-o; objetos que representam um arquivo
+     (com .arquivo ou .arquivoId) passam por "aoArquivo". */
+  async function copiarComArquivos(v, aoArquivo){
+    if (Array.isArray(v)){ const out = []; for (const x of v) out.push(await copiarComArquivos(x, aoArquivo)); return out; }
+    if (v && typeof v === "object" && !(v instanceof Blob)){
+      const out = {};
+      for (const [k, x] of Object.entries(v)){
+        if (k === "arquivo" || k === "arquivoId" || k === "arquivoBackup") continue;
+        out[k] = await copiarComArquivos(x, aoArquivo);
+      }
+      if (v.arquivo instanceof Blob || v.arquivoId || v.arquivoBackup) Object.assign(out, await aoArquivo(v));
+      return out;
+    }
+    return v;
+  }
+  async function exportarBackup(){
+    showToast("Preparando o backup…", "success");
+    const arquivos = {}, faltando = [];
+    const dados = {};
+    for (const key of Object.keys(DEFAULTS)){
+      dados[key] = await copiarComArquivos(STATE[key], async obj => {
+        try{
+          const blob = await obterArquivoAnexo(obj);
+          if (!blob){ faltando.push(obj.nome || "arquivo"); return {}; }
+          const id = uid() + uid();
+          arquivos[id] = { nome: obj.nome || "", tipo: blob.type || obj.tipo || "", base64: await blobParaBase64(blob) };
+          return { arquivoBackup: id };
+        }catch(e){ faltando.push(obj.nome || "arquivo"); return {}; }
+      });
+    }
+    const backup = { formato: BACKUP_FORMATO, versao: 1, exportadoEm: new Date().toISOString(), dados, arquivos };
+    await saveFile({ filename: `backup-secretaria-${todayISO()}.json`, data: new Blob([JSON.stringify(backup)], { type: "application/json" }) });
+    if (faltando.length) await alertModal(`Backup gerado. ${faltando.length} anexo(s) não puderam ser incluídos porque não estão mais guardados: ${faltando.slice(0, 5).join(", ")}${faltando.length > 5 ? "…" : ""}`);
+  }
+  async function importarBackup(file){
+    if (!file) return;
+    let backup;
+    try{ backup = JSON.parse(await file.text()); }
+    catch(e){ await alertModal("Este arquivo não é um backup válido (não foi possível ler o JSON)."); return; }
+    if (!backup || backup.formato !== BACKUP_FORMATO || !backup.dados || typeof backup.dados !== "object"){
+      await alertModal("Este arquivo não é um backup da Secretaria Executiva."); return;
+    }
+    const d = backup.dados;
+    const quando = backup.exportadoEm ? new Date(backup.exportadoEm).toLocaleString("pt-BR") : "data desconhecida";
+    const resumo = `${(d.pastores || []).length} pastores, ${(d.igrejas || []).length} igrejas, ${(d.documentosEntrada || []).length + (d.documentosSaida || []).length} documentos, ${(d.reunioes || []).length} reuniões e ${Object.keys(backup.arquivos || {}).length} anexo(s)`;
+    if (!(await confirmModal(`Importar o backup de ${quando} (${resumo})? Isso SUBSTITUI todos os dados atuais desta conta.`))) return;
+    if (CLOUD_ATIVO && CARGA_FALHOU){ await alertModal("Seus dados atuais não foram carregados. Recarregue a página e tente importar de novo."); return; }
+    showToast("Importando o backup… não feche a página.", "success");
+    const anteriores = [];
+    await copiarComArquivos(STATE, async obj => { if (obj.arquivoId) anteriores.push(obj); return {}; });
+    const novos = {};
+    let falhas = 0;
+    for (const [id, a] of Object.entries(backup.arquivos || {})){
+      try{ novos[id] = await guardarArquivoAnexo(uid(), a.nome, base64ParaBlob(a.base64, a.tipo)); }
+      catch(e){ console.warn("Falha ao importar arquivo", a.nome, e); falhas++; }
+    }
+    let ok = true;
+    for (const key of Object.keys(DEFAULTS)){
+      STATE[key] = d[key] !== undefined
+        ? await copiarComArquivos(d[key], async obj => (obj.arquivoBackup && novos[obj.arquivoBackup]) || {})
+        : DEFAULTS[key];
+      ok = (await gravarFatia(key, STATE[key])) && ok;
+    }
+    migrarReunioesParaDias();
+    if (ok) apagarArquivosAnexos(anteriores); // arquivos dos dados substituídos
+    renderShell();
+    await alertModal(ok
+      ? `Backup importado: ${resumo}.${falhas ? ` ${falhas} anexo(s) não puderam ser gravados.` : ""}`
+      : "O backup foi carregado na tela, mas parte dos dados não pôde ser salva. Verifique a conexão e importe de novo.");
+  }
+
+  async function gravarFatia(key, value){
+    if (CLOUD_ATIVO){
+      if (!CURRENT_USER || CARGA_FALHOU) return false;
+      try{ await nuvem.gravarFatia(key, value); return true; }
+      catch(e){ console.warn("Falha ao salvar na nuvem", key, e); return false; }
+    }
+    return await dbSet(key, value);
   }
 
   /* Mensagem de status (rodapé da tela) confirmando se a alteração foi
@@ -903,6 +1087,11 @@
     if (!el) return;
     el.className = "save-status" + (saveState.status === "saving" ? " is-saving" : saveState.status === "error" ? " is-error" : "");
     const hora = saveState.at ? saveState.at.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "";
+    if (CARGA_FALHOU){
+      el.className = "save-status is-error";
+      el.innerHTML = `<span class="save-dot" aria-hidden="true"></span>Dados não carregados — recarregue a página`;
+      return;
+    }
     const texto = saveState.status === "saving" ? "Salvando…"
       : saveState.status === "error" ? "Não salvo — verifique a conexão"
       : saveState.status === "saved" ? `Salvo às ${hora}`
@@ -914,9 +1103,11 @@
     renderActiveTab();
     pendingSaves++;
     saveState = { status: "saving", at: saveState.at }; renderSaveStatus();
-    const ok = CLOUD_ATIVO ? await persistState() : await dbSet(key, value);
+    const ok = await gravarFatia(key, value);
     pendingSaves--;
-    if (!ok){
+    if (!ok && CARGA_FALHOU){
+      showToast("Seus dados não foram carregados da nuvem, então nada foi salvo. Recarregue a página.", "error");
+    } else if (!ok){
       saveState = { status: "error", at: saveState.at };
       showToast("Não foi possível salvar as alterações agora. Elas podem se perder ao recarregar a página.", "error");
     } else if (pendingSaves === 0){
@@ -926,7 +1117,7 @@
   }
 
   /* ============================================================
-     Login / cadastro (somente quando o Supabase está configurado)
+     Login / cadastro (somente quando o Firebase está configurado)
      ============================================================ */
   let authMode = "login", authError = "", authBusy = false;
 
@@ -975,29 +1166,22 @@
     if (!email || !senha){ authError = "Preencha e-mail e senha."; renderAuthGate(); return; }
     if (authMode === "signup" && senha.length < 8){ authError = "A senha precisa ter pelo menos 8 caracteres."; renderAuthGate(); return; }
     authBusy = true; authError = ""; renderAuthGate();
-    const { data, error } = authMode === "signup"
-      ? await supa.auth.signUp({ email, password: senha })
-      : await supa.auth.signInWithPassword({ email, password: senha });
+    const erro = authMode === "signup" ? await nuvem.criarConta(email, senha) : await nuvem.entrar(email, senha);
     authBusy = false;
-    if (error){ authError = error.message; renderAuthGate(); return; }
-    if (authMode === "signup" && data && !data.session){
-      authMode = "login"; authError = "";
-      await alertModal("Conta criada! Verifique seu e-mail para confirmar o cadastro antes de entrar.");
-      renderAuthGate();
-      return;
-    }
-    // A partir daqui, onAuthStateChange assume: carrega os dados e mostra o sistema.
+    if (erro){ authError = erro; renderAuthGate(); return; }
+    if (authMode === "signup") showToast("Conta criada! Enviamos um e-mail para confirmar o endereço.", "success");
+    // A partir daqui, aoMudarSessao assume: carrega os dados e mostra o sistema.
   }
 
   async function onEsqueciSenha(){
     const email = document.getElementById("auth-email").value.trim();
     if (!email){ authError = "Digite seu e-mail acima e clique em \"Esqueci a senha\" de novo."; renderAuthGate(); return; }
-    const { error } = await supa.auth.resetPasswordForEmail(email);
-    await alertModal(error ? "Não foi possível enviar o e-mail de redefinição agora." : "Se este e-mail estiver cadastrado, você vai receber um link para redefinir a senha.");
+    const erro = await nuvem.redefinirSenha(email);
+    await alertModal(erro ? erro : "Se este e-mail estiver cadastrado, você vai receber um link para redefinir a senha.");
   }
 
   async function logout(){
-    if (CLOUD_ATIVO) await supa.auth.signOut();
+    if (CLOUD_ATIVO) await nuvem.sair();
   }
 
   /* ============================================================
@@ -3378,6 +3562,15 @@
           </div>
         </div>
 
+        <div style="margin-top:14px;">
+          <label class="field-label">Backup dos dados</label>
+          <p class="section-sub" style="margin:0 0 8px;">Baixe uma cópia completa (cadastros, documentos, reuniões e anexos) num arquivo .json e guarde em lugar seguro. Para restaurar, use "Importar backup" — isso substitui todos os dados atuais desta conta.</p>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-sm" id="cfg-backup-exportar">${icon("download", 13)} Exportar backup</button>
+            <label class="btn btn-sm" style="cursor:pointer;">${icon("upload", 13)} Importar backup<input type="file" accept=".json,application/json" id="cfg-backup-importar" style="display:none;"></label>
+          </div>
+        </div>
+
         <div style="display:grid; grid-template-columns:1.6fr 120px; gap:12px; margin-top:14px;">
           <div>
             <label class="field-label">Nome do Sínodo ao qual este presbitério pertence</label>
@@ -3409,6 +3602,8 @@
       container.querySelector("#cfg-logo-file").addEventListener("change", e => onLogoFile(e.target.files[0]));
       const removeBtn = container.querySelector("#cfg-logo-remove");
       if (removeBtn) removeBtn.addEventListener("click", removerLogo);
+      container.querySelector("#cfg-backup-exportar").addEventListener("click", exportarBackup);
+      container.querySelector("#cfg-backup-importar").addEventListener("change", e => { importarBackup(e.target.files[0]); e.target.value = ""; });
       container.querySelectorAll("[data-fonte-etiqueta]").forEach(el => el.addEventListener("change", e => onFonteEtiquetaFile(el.getAttribute("data-fonte-etiqueta"), e.target.files[0])));
       const fonteRemove = container.querySelector("#cfg-fonte-remove");
       if (fonteRemove) fonteRemove.addEventListener("click", removerFonteEtiqueta);
@@ -3980,8 +4175,7 @@
     }
     document.getElementById("app").innerHTML = `<div style="min-height:100vh; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:13px;">Carregando…</div>`;
     let authInitialized = false;
-    supa.auth.onAuthStateChange(async (_event, session) => {
-      const newUser = session ? session.user : null;
+    nuvem.aoMudarSessao(async newUser => {
       const wasLoggedIn = !!CURRENT_USER;
       const isLoggedIn = !!newUser;
       CURRENT_USER = newUser;
@@ -3991,7 +4185,7 @@
         return;
       }
       if (isLoggedIn && !wasLoggedIn){ await loadAll(); renderShell(); }
-      else if (!isLoggedIn && wasLoggedIn){ STORE_READY = false; authMode = "login"; authError = ""; renderAuthGate(); }
+      else if (!isLoggedIn && wasLoggedIn){ STORE_READY = false; CARGA_FALHOU = false; authMode = "login"; authError = ""; renderAuthGate(); }
       /* mesmo usuário (ex.: renovação de token em segundo plano): não recarrega a tela */
     });
   }
