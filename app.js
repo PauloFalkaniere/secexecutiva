@@ -1280,6 +1280,36 @@
     return [...new Set([...pastoresNomes, ...presbiterosNomes])];
   }
 
+  /* -- CPF: guardado formatado (000.000.000-00). Pastores têm o campo
+     p.cpf; presbíteros (representante e suplentes, que são só nomes no
+     cadastro da igreja) ficam em i.cpfs = { nome: cpf }. -- */
+  function fmtCPF(v){
+    const d = String(v || "").replace(/\D/g, "").slice(0, 11);
+    if (d.length !== 11) return String(v || "").trim();
+    return `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}`;
+  }
+  function cpfValido(v){
+    const d = String(v || "").replace(/\D/g, "");
+    if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return false;
+    const dv = n => { let s = 0; for (let i = 0; i < n; i++) s += Number(d[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+    return dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
+  }
+  /* CPF de quem está na chamada de uma reunião: procura no cadastro de
+     pastores e, para presbíteros, no cadastro da igreja. */
+  function cpfDoMembro(m){
+    if (m.cpf) return m.cpf;
+    const pastor = (STATE.pastores || []).find(p => p.nome === m.nome && p.cpf);
+    if (pastor) return pastor.cpf;
+    const ig = m.igrejaId ? (STATE.igrejas || []).find(i => i.id === m.igrejaId) : null;
+    if (ig && ig.cpfs && ig.cpfs[m.nome]) return ig.cpfs[m.nome];
+    const outra = (STATE.igrejas || []).find(i => i.cpfs && i.cpfs[m.nome]);
+    return outra ? outra.cpfs[m.nome] : "";
+  }
+  function cpfInputHtml(attr, valor, extraStyle){
+    const invalido = valor && !cpfValido(valor);
+    return `<input ${attr} inputmode="numeric" maxlength="14" placeholder="CPF" value="${esc(valor || "")}" title="${invalido ? "CPF inválido — confira os dígitos" : "CPF"}" style="${invalido ? "border-color:var(--seal); color:var(--seal);" : ""}${extraStyle || ""}">`;
+  }
+
   /* -- cargos predefinidos da Comissão Executiva. Todos os mandatos são
      anuais, exceto o de Secretário Executivo, que dura três anos. -- */
   const CARGOS_EXECUTIVOS = ["Presidente", "Vice-Presidente", "Secretário Executivo", "1º Secretário", "2º Secretário", "Tesoureiro"];
@@ -2557,6 +2587,32 @@
       `, { watermark: true });
     }
 
+    /* Lista de assinaturas: só os presentes, uma folha por dia da
+       reunião (cada dia tem a sua chamada). CPF vem do cadastro; quem não
+       tem CPF cadastrado fica com o campo em branco para preencher à mão. */
+    async function printAssinaturas(r){
+      const ordemGrupo = id => { const i = GRUPOS_REUNIAO.findIndex(g => g.id === id); return i < 0 ? 99 : i; };
+      const grupoLabel = m => { const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo); return g ? (g.categoria ? g.label : g.label.replace(/\s*\(.*\)$/, "")) : m.grupo; };
+      const dias = diasDaReuniao(r);
+      const folhas = dias.map(d => ({ dia: d, presentes: r.membros
+        .filter(m => presencaNoDia(m, d) === "Presente")
+        .sort((a, b) => ordemGrupo(a.grupo) - ordemGrupo(b.grupo) || a.nome.localeCompare(b.nome, "pt-BR")) }))
+        .filter(f => f.presentes.length);
+      if (!folhas.length){ await alertModal("Ninguém está marcado como presente nesta reunião. Faça a chamada antes de gerar a lista de assinaturas."); return; }
+      const igrejaDe = m => { const ig = m.igrejaId ? (STATE.igrejas || []).find(i => i.id === m.igrejaId) : null; return ig ? ig.nome : ""; };
+      printDoc(`Lista de assinaturas — reunião de ${fmtPeriodoCurto(r)}`, folhas.map((f, fi) => `
+        <div ${fi ? 'style="page-break-before:always; break-before:page;"' : ""}>
+          ${fi ? `<h2 class="print-title" style="font-size:16px; margin:0 0 8px;">Lista de assinaturas — reunião de ${esc(fmtPeriodoCurto(r))}</h2>` : ""}
+          ${r.tipo ? `<p style="font-size:12px;margin:${fi ? 0 : -8}px 0 4px;"><b>${esc(r.tipo)}</b></p>` : ""}
+          ${dias.length > 1 ? `<p style="font-size:12.5px;margin:0 0 4px;"><b>${esc(fmtDiaSemana(f.dia))}</b></p>` : ""}
+          ${r.local ? `<p style="font-size:12px;color:#6B6350;margin:0 0 12px;">${esc(r.local)}</p>` : ""}
+          <table class="print-table print-assinaturas">
+            <thead><tr><th style="width:26px;">Nº</th><th>Nome</th><th>Categoria / Igreja</th><th style="width:118px;">CPF</th><th style="width:34%;">Assinatura</th></tr></thead>
+            <tbody>${f.presentes.map((m, i) => `<tr><td>${i + 1}</td><td>${esc(m.nome)}</td><td>${esc(igrejaDe(m) || grupoLabel(m))}</td><td>${esc(cpfDoMembro(m))}</td><td></td></tr>`).join("")}</tbody>
+          </table>
+        </div>`).join(""), { watermark: true });
+    }
+
     function membrosEfetivosPresentes(r){
       return r.membros.filter(m => {
         const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo);
@@ -3012,6 +3068,7 @@
               <span style="font-size:12px; color:var(--muted);">${presentes}/${r.membros.length} presentes${nDias > 1 ? " (em algum dia)" : ""}</span>
               <button class="btn-icon" data-baixar-etiquetas-r="${r.id}" title="Baixar etiquetas de presença em PDF">${icon("download", 14)}</button>
               <button class="btn-icon" data-print-badges-r="${r.id}" title="Ver e imprimir etiquetas de presença (para a carteira)">${icon("tag", 14)}</button>
+              <button class="btn-icon" data-assinaturas-r="${r.id}" title="Lista de assinaturas dos presentes (com CPF)">${icon("pencil", 14)}</button>
               <button class="btn-icon" data-print-r="${r.id}" title="Imprimir lista de presença">${icon("printer", 14)}</button>
               <button class="btn-icon" data-remove-r="${r.id}" title="Excluir">${icon("trash", 14)}</button>
             </div>
@@ -3127,6 +3184,7 @@
         }));
         container.querySelectorAll("[data-just-print]").forEach(el => el.addEventListener("click", () => printJustificativas(getReuniao(el.getAttribute("data-just-print")))));
         container.querySelectorAll("[data-remove-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); removeReuniao(el.getAttribute("data-remove-r")); }));
+        container.querySelectorAll("[data-assinaturas-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); printAssinaturas(list.find(r => r.id === el.getAttribute("data-assinaturas-r"))); }));
         container.querySelectorAll("[data-print-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); printAttendance(list.find(r => r.id === el.getAttribute("data-print-r"))); }));
         container.querySelectorAll("[data-print-badges-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); imprimirEtiquetas(list.find(r => r.id === el.getAttribute("data-print-badges-r"))); }));
         container.querySelectorAll("[data-baixar-etiquetas-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); baixarEtiquetas(list.find(r => r.id === el.getAttribute("data-baixar-etiquetas-r"))); }));
@@ -3305,7 +3363,7 @@
   /* ---------- MEU PRESBITÉRIO (configurações, membros e comissões) ---------- */
   TABS.config = (function(){
 
-    let formPastor = { nome: "", igreja: "", status: "Ativo", designacao: "Pastor Efetivo", campoAtuacao: "", agenciaMissionaria: "", cedidoPara: "" };
+    let formPastor = { nome: "", cpf: "", igreja: "", status: "Ativo", designacao: "Pastor Efetivo", campoAtuacao: "", agenciaMissionaria: "", cedidoPara: "" };
     let editingPastorId = null, editDraftPastor = {};
     let formIgreja = { nome: "", cidade: "" };
     let editingIgrejaId = null, editDraftIgreja = {};
@@ -3319,11 +3377,11 @@
     const candidatos = () => STATE.candidatos || [];
 
     /* -- pastores -- */
-    function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), { id: uid(), ...formPastor }]); formPastor = { nome:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
+    function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), { id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) }]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
     async function removePastor(id){ if(await confirmModal("Excluir este pastor do cadastro?")) setSlice("pastores", pastores().filter(p => p.id !== id)); }
     function setStatusPastor(id, status){ setSlice("pastores", pastores().map(p => p.id === id ? { ...p, status } : p)); }
-    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, igreja:p.igreja, designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
-    function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? { ...p, ...editDraftPastor } : p)); }
+    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", igreja:p.igreja, designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
+    function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? { ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) } : p)); }
     function cancelEditPastor(){ editingPastorId = null; renderActiveTab(); }
 
     /* -- igrejas -- */
@@ -3336,12 +3394,17 @@
     function startEditIgreja(i){ editingIgrejaId = i.id; editDraftIgreja = { nome:i.nome, cidade:i.cidade }; renderActiveTab(); }
     function saveEditIgreja(){ const id = editingIgrejaId; editingIgrejaId = null; setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, ...editDraftIgreja } : i)); }
     function cancelEditIgreja(){ editingIgrejaId = null; renderActiveTab(); }
+    function setCpfPresbitero(id, nome, cpf){
+      if (!nome) return;
+      setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, cpfs: { ...(i.cpfs || {}), [nome]: fmtCPF(cpf) } } : i));
+    }
     function setRepresentante(id, nome){ setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, representante: nome } : i)); }
     function addSuplente(id){
-      const nome = suplenteDraft[id];
+      const nome = (suplenteDraft[id] || "").trim();
       if (!nome) return;
-      suplenteDraft[id] = "";
-      setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, suplentes: [...new Set([...(i.suplentes||[]), nome])] } : i));
+      const cpf = fmtCPF(suplenteDraft[id + ":cpf"]);
+      suplenteDraft[id] = ""; suplenteDraft[id + ":cpf"] = "";
+      setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, suplentes: [...new Set([...(i.suplentes||[]), nome])], cpfs: cpf ? { ...(i.cpfs || {}), [nome]: cpf } : (i.cpfs || {}) } : i));
     }
     function removeSuplente(id, idx){ setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, suplentes: (i.suplentes||[]).filter((_,ix)=>ix!==idx) } : i)); }
 
@@ -3373,8 +3436,9 @@
       const list = pastores(); const igr = igrejas();
       container.innerHTML = `
         <div style="margin-bottom:14px;">
-          <div style="display:grid; grid-template-columns:1.8fr 1.3fr 1fr 1.3fr auto; gap:8px;">
+          <div style="display:grid; grid-template-columns:2.4fr 130px 1.2fr 0.9fr 1.2fr auto; gap:8px;">
             <input placeholder="Nome do pastor (ex.: Rev. Fulano de Tal)" id="p-nome" value="${esc(formPastor.nome)}">
+            ${cpfInputHtml('id="p-cpf"', formPastor.cpf)}
             <select id="p-igreja"><option value="">Igreja em que atua</option>${igr.map(i => `<option value="${esc(i.nome)}" ${formPastor.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
             <select id="p-status">${STATUS_PASTOR.map(s => `<option ${formPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
             <select id="p-designacao">${DESIGNACOES.map(d => `<option ${formPastor.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
@@ -3386,9 +3450,10 @@
         <div class="list-col">
           ${list.map((p, idx) => editingPastorId === p.id ? `
             <div class="row-card" style="display:block;">
-              <div style="display:grid; grid-template-columns:26px 1.4fr 1fr 1.2fr auto; align-items:center; gap:8px;">
+              <div style="display:grid; grid-template-columns:26px 1.4fr 140px 1fr 1.2fr auto; align-items:center; gap:8px;">
                 <span style="color:var(--muted); font-size:12px;">${String(idx+1).padStart(2,"0")}</span>
                 <input data-edit-field="nome" value="${esc(editDraftPastor.nome)}">
+                ${cpfInputHtml('data-edit-field="cpf"', editDraftPastor.cpf)}
                 <select data-edit-field="igreja"><option value="">—</option>${igr.map(i => `<option value="${esc(i.nome)}" ${editDraftPastor.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
                 <select data-edit-field="designacao">${DESIGNACOES.map(d => `<option ${editDraftPastor.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
                 <span style="display:flex; gap:4px;">
@@ -3412,6 +3477,7 @@
               </div>
               <div style="padding-left:34px; margin-top:5px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                 ${pillHtml(p.designacao || "Pastor Efetivo", "muted")}
+                <span style="font-size:11.5px; color:${p.cpf && !cpfValido(p.cpf) ? "var(--seal)" : "var(--muted)"};">${p.cpf ? `CPF: <b style="color:inherit;">${esc(p.cpf)}</b>${cpfValido(p.cpf) ? "" : " (inválido)"}` : "sem CPF"}</span>
                 ${(DESIGNACAO_INFO[p.designacao] && DESIGNACAO_INFO[p.designacao].extraField && p[DESIGNACAO_INFO[p.designacao].extraField]) ? `<span style="font-size:11.5px; color:var(--muted);">${esc(DESIGNACAO_INFO[p.designacao].extraLabel)}: <b style="color:var(--ink-soft);">${esc(p[DESIGNACAO_INFO[p.designacao].extraField])}</b></span>` : ""}
               </div>
             </div>
@@ -3419,6 +3485,7 @@
         </div>
       `;
       container.querySelector("#p-nome").addEventListener("input", e => formPastor.nome = e.target.value);
+      container.querySelector("#p-cpf").addEventListener("input", e => formPastor.cpf = e.target.value);
       container.querySelector("#p-igreja").addEventListener("change", e => formPastor.igreja = e.target.value);
       container.querySelector("#p-status").addEventListener("change", e => formPastor.status = e.target.value);
       container.querySelector("#p-designacao").addEventListener("change", e => { formPastor.designacao = e.target.value; renderActiveTab(); });
@@ -3432,6 +3499,7 @@
         if (editingPastorId !== p.id) return;
         const row = container.querySelector(`#p-save-${p.id}`).closest(".row-card");
         row.querySelector('[data-edit-field="nome"]').addEventListener("input", e => editDraftPastor.nome = e.target.value);
+        row.querySelector('[data-edit-field="cpf"]').addEventListener("input", e => editDraftPastor.cpf = e.target.value);
         row.querySelector('[data-edit-field="igreja"]').addEventListener("change", e => editDraftPastor.igreja = e.target.value);
         row.querySelector('[data-edit-field="designacao"]').addEventListener("change", e => { editDraftPastor.designacao = e.target.value; renderActiveTab(); });
         const editExtra = row.querySelector('[data-edit-extra]');
@@ -3486,17 +3554,23 @@
               ${expanded ? `
                 <div class="acc-body" style="padding-top:12px;">
                   <label class="field-label">Presbítero representante (nas reuniões do presbitério)</label>
-                  <input data-representante="${i.id}" style="margin-bottom:12px;" placeholder="Nome do presbítero representante" value="${esc(i.representante || "")}">
+                  <div style="display:grid; grid-template-columns:1fr 150px; gap:8px; margin-bottom:12px;">
+                    <input data-representante="${i.id}" placeholder="Nome do presbítero representante" value="${esc(i.representante || "")}">
+                    ${i.representante ? cpfInputHtml(`data-cpf-presb="${i.id}|${esc(i.representante)}"`, (i.cpfs || {})[i.representante]) : `<input disabled placeholder="CPF">`}
+                  </div>
                   <label class="field-label">Suplentes (outros presbíteros)</label>
-                  <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                  <div class="list-col" style="margin-bottom:8px;">
                     ${(i.suplentes||[]).length === 0 ? '<span class="empty-note" style="margin:0;">Nenhum suplente indicado.</span>' : (i.suplentes||[]).map((s, sidx) => `
-                      <span style="display:inline-flex; align-items:center; gap:4px; font-size:12px; background:var(--gold-soft); color:var(--gold); padding:3px 8px; border-radius:999px;">
-                        ${esc(s)} <span style="cursor:pointer;" data-suplente-remove="${i.id}:${sidx}">${icon("x", 11)}</span>
-                      </span>
+                      <div style="display:grid; grid-template-columns:1fr 150px auto; gap:8px; align-items:center; font-size:12.5px;">
+                        <span>${esc(s)}</span>
+                        ${cpfInputHtml(`data-cpf-presb="${i.id}|${esc(s)}"`, (i.cpfs || {})[s], "font-size:12px; padding:4px 8px;")}
+                        <button class="btn-icon" data-suplente-remove="${i.id}:${sidx}" title="Remover suplente">${icon("x", 12)}</button>
+                      </div>
                     `).join("")}
                   </div>
-                  <div style="display:flex; gap:8px;">
+                  <div style="display:grid; grid-template-columns:1fr 150px auto; gap:8px;">
                     <input data-suplente-input="${i.id}" placeholder="Nome do presbítero suplente" value="${esc(suplenteDraft[i.id] || "")}">
+                    ${cpfInputHtml(`data-suplente-cpf="${i.id}"`, suplenteDraft[i.id + ":cpf"])}
                     <button class="btn btn-sm" data-suplente-add="${i.id}">${icon("plus", 13)} Adicionar suplente</button>
                   </div>
                 </div>
@@ -3523,6 +3597,11 @@
       container.querySelectorAll("[data-suplente-input]").forEach(el => {
         el.addEventListener("input", e => suplenteDraft[el.getAttribute("data-suplente-input")] = e.target.value);
         el.addEventListener("keydown", e => { if (e.key === "Enter") addSuplente(el.getAttribute("data-suplente-input")); });
+      });
+      container.querySelectorAll("[data-suplente-cpf]").forEach(el => el.addEventListener("input", e => suplenteDraft[el.getAttribute("data-suplente-cpf") + ":cpf"] = e.target.value));
+      container.querySelectorAll("[data-cpf-presb]").forEach(el => {
+        el.addEventListener("change", e => { const a = el.getAttribute("data-cpf-presb"); const k = a.indexOf("|"); setCpfPresbitero(a.slice(0, k), a.slice(k + 1), e.target.value); });
+        el.addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
       });
       container.querySelectorAll("[data-suplente-add]").forEach(el => el.addEventListener("click", () => addSuplente(el.getAttribute("data-suplente-add"))));
       container.querySelectorAll("[data-suplente-remove]").forEach(el => el.addEventListener("click", () => {
