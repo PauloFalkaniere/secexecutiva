@@ -2557,12 +2557,30 @@
       }).map(m => m.nome);
     }
 
+    /* Quem pode compor comissão: todos os membros efetivos do
+       presbitério (os da chamada desta reunião + os cadastrados em
+       pastores/igrejas), presentes ou não — dá pra montar a comissão
+       antes de fazer a chamada. A presença só serve para colorir:
+       verde = presente, vermelho = ausente/justificado/sem chamada. */
+    function membrosParaComissao(r){
+      const presentes = new Set(membrosEfetivosPresentes(r));
+      const daReuniao = r.membros.filter(m => {
+        const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo);
+        return g && g.categoria;
+      }).map(m => m.nome);
+      const nomes = [...new Set([...daReuniao, ...membrosEfetivosGlobais()])].filter(Boolean)
+        .sort((a, b) => a.localeCompare(b, "pt-BR"));
+      return nomes.map(nome => ({ nome, presente: presentes.has(nome) }))
+        .sort((a, b) => (b.presente - a.presente));
+    }
+
     function comissoesHtml(r){
       const list = r.comissoes || [];
-      const elegiveis = membrosEfetivosPresentes(r);
+      const elegiveis = membrosParaComissao(r);
+      const presentes = new Set(elegiveis.filter(e => e.presente).map(e => e.nome));
       return `
         <div>
-          <p class="empty-note" style="margin:0 0 10px;">Todos os membros efetivos presentes (ministros e presbíteros) podem compor uma comissão.</p>
+          <p class="empty-note" style="margin:0 0 10px;">Todos os membros efetivos do presbitério (ministros e presbíteros) podem compor uma comissão, mesmo antes da chamada. <span style="color:var(--green); font-weight:600;">● Verde</span> = presente; <span style="color:var(--seal); font-weight:600;">● vermelho</span> = ausente ou ainda sem presença registrada.</p>
           <div style="display:flex; gap:8px; margin-bottom:10px;">
             <input style="font-size:12.5px;" placeholder="Nome da comissão (ex.: Comissão de Educação Teológica)" data-comissao-nome="${r.id}" value="${esc(comissaoNomeDraft[r.id] || "")}">
             <button class="btn btn-sm" data-comissao-criar="${r.id}">${icon("plus", 13)} Criar</button>
@@ -2577,15 +2595,15 @@
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px;">
                   ${c.membros.map((m, i) => `
-                    <span style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:999px;">
+                    <span title="${presentes.has(m) ? "Presente" : "Ausente / sem presença registrada"}" style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(${presentes.has(m) ? "--green-soft" : "--seal-soft"}); color:var(${presentes.has(m) ? "--green" : "--seal"}); padding:3px 7px; border-radius:999px;">
                       ${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-comissao-membro-remove="${r.id}:${c.id}:${i}">${icon("x", 10)}</span>
                     </span>
                   `).join("")}
                   ${c.membros.length === 0 ? '<span class="empty-note" style="margin:0;">Nenhum membro ainda.</span>' : ""}
                 </div>
                 <select style="font-size:11.5px; margin-bottom:6px;" data-comissao-membro-select="${r.id}:${c.id}">
-                  <option value="">Selecionar membro efetivo presente...</option>
-                  ${elegiveis.map(nome => `<option value="${esc(nome)}">${esc(nome)}</option>`).join("")}
+                  <option value="">Selecionar membro efetivo...</option>
+                  ${elegiveis.filter(e => !c.membros.includes(e.nome)).map(e => `<option value="${esc(e.nome)}" style="color:${e.presente ? "var(--green)" : "var(--seal)"};">${e.presente ? "🟢" : "🔴"} ${esc(e.nome)}${e.presente ? "" : " (ausente)"}</option>`).join("")}
                 </select>
                 <button class="btn btn-sm" style="width:100%; justify-content:center; margin-bottom:8px;" data-comissao-membro-add="${r.id}:${c.id}">${icon("plus", 12)} Adicionar</button>
                 ${c.membros.length > 0 ? `
