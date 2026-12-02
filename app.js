@@ -1234,7 +1234,14 @@
   const FASE_TONE = { "Candidato": "muted", "Licenciado": "gold", "Ordenado": "green" };
   const STATUS_PASTOR = ["Ativo", "Licenciado", "Emérito", "Transferido"];
   const STATUS_TONE = { "Ativo": "green", "Licenciado": "gold", "Emérito": "muted", "Transferido": "seal" };
-  const PRESENCA_OPCOES = ["Presente", "Ausente", "Justificado"];
+  /* A chamada é feita no ato: só Presente/Ausente. A justificativa da
+     ausência chega na reunião seguinte e é deliberada pelo plenário na
+     aba "Justificativas" daquela reunião (fica gravada em
+     m.justificativa, no registro da reunião em que a pessoa faltou).
+     "Justificado" continua existindo só para registros antigos. */
+  const PRESENCA_OPCOES = ["Presente", "Ausente"];
+  const JUSTIFICATIVA_DECISOES = ["Aceita", "Não aceita", "Não apresentada"];
+  const JUSTIFICATIVA_TONE = { "Aceita": "green", "Não aceita": "seal", "Não apresentada": "muted" };
   const PRESENCA_TONE = { "Presente": "green", "Ausente": "seal", "Justificado": "gold" };
   const ANEXO_ACCEPT = ".pdf,application/pdf";
 
@@ -2837,6 +2844,8 @@
                     <div style="display:flex; justify-content:space-between; align-items:center; font-size:13px; padding:3px 2px; gap:8px;">
                       <span style="min-width:0;">${nomeCampo}${varios ? `<span class="dia-resumo" title="${esc(dias.map(d => fmtDiaSemana(d) + ": " + presencaNoDia(m, d)).join(" · "))}">${dias.map(d => { const st = presencaNoDia(m, d); return `<i class="${st === "Presente" ? "p" : st === "Justificado" ? "j" : "a"}"></i>`; }).join("")}</span>` : ""}</span>
                       <div style="display:flex; gap:5px; align-items:center; flex-shrink:0;">
+                        ${presencaNoDia(m, dia) === "Justificado" ? `<span title="Registro antigo, de quando a chamada tinha a opção Justificado">${pillHtml("Justificado", "gold")}</span>` : ""}
+                        ${m.justificativa && presencaGeral(m, r) === "Ausente" ? `<span style="font-size:11px; color:var(--muted);" title="${esc(m.justificativa.motivo || "")}">Justificativa: ${esc(m.justificativa.decisao.toLowerCase())}</span>` : ""}
                         ${PRESENCA_OPCOES.map(op => `
                           <button class="pill-btn" data-presenca="${r.id}:${m.id}:${op}:${dia}" aria-pressed="${presencaNoDia(m, dia)===op}" style="opacity:${presencaNoDia(m, dia)===op?1:.35};">
                             ${pillHtml(op, PRESENCA_TONE[op], { dot: true, watermark: true })}
@@ -2881,8 +2890,97 @@
       `;
     }
 
+    /* -- justificativas de ausência (cobradas na reunião seguinte) -- */
+    const justificativaDraft = {};
+    /* Ausências de membros efetivos em reuniões anteriores a r que ainda
+       não foram deliberadas — mais as que foram deliberadas nesta própria
+       reunião (para aparecerem com a decisão). Uma decisão registrada
+       numa reunião que foi excluída volta a ficar pendente. */
+    function ausenciasParaJustificar(r){
+      const ids = new Set(reunioes().map(x => x.id));
+      return reunioes()
+        .filter(p => p.id !== r.id && p.data && r.data && p.data < r.data)
+        .sort((a, b) => a.data.localeCompare(b.data))
+        .map(p => ({
+          reuniao: p,
+          itens: p.membros.filter(m => {
+            const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo);
+            if (!g || !g.categoria || presencaGeral(m, p) !== "Ausente") return false;
+            const j = m.justificativa;
+            return !j || !ids.has(j.reuniaoId) || j.reuniaoId === r.id;
+          }),
+        }))
+        .filter(x => x.itens.length);
+    }
+    function numPendentes(r){
+      return ausenciasParaJustificar(r).reduce((n, x) => n + x.itens.filter(m => !m.justificativa || m.justificativa.reuniaoId !== r.id).length, 0);
+    }
+    function nomeAusente(m){
+      const ig = m.igrejaId ? (STATE.igrejas || []).find(x => x.id === m.igrejaId) : null;
+      return ig ? `${m.nome} (${ig.nome})` : m.nome;
+    }
+    function deliberarJustificativa(reuniaoAtualId, reuniaoFaltaId, membroId, decisao){
+      const chave = reuniaoFaltaId + ":" + membroId;
+      const motivo = (justificativaDraft[chave] || "").trim();
+      delete justificativaDraft[chave];
+      save(reunioes().map(x => x.id !== reuniaoFaltaId ? x : { ...x, membros: x.membros.map(m => {
+        if (m.id !== membroId) return m;
+        if (!decisao){ const { justificativa, ...resto } = m; return resto; }
+        return { ...m, justificativa: { decisao, motivo, reuniaoId: reuniaoAtualId, data: todayISO() } };
+      }) }));
+    }
+    function justificativasHtml(r){
+      const grupos = ausenciasParaJustificar(r);
+      return `
+        <div>
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px;">
+            <p class="empty-note" style="margin:0;">Ausências de membros efetivos em reuniões anteriores ainda sem deliberação. Registre o motivo apresentado e a decisão do plenário. Quem não justificar continua aparecendo nas reuniões seguintes até haver deliberação.</p>
+            ${grupos.length ? `<button class="btn btn-sm" data-just-print="${r.id}" style="flex-shrink:0;">${icon("printer", 13)} Imprimir pendências</button>` : ""}
+          </div>
+          ${grupos.length === 0 ? '<p class="empty-note" style="margin:0;">Nenhuma ausência pendente de justificativa.</p>' : grupos.map(({ reuniao: p, itens }) => `
+            <div style="margin-bottom:14px;">
+              <p style="font-size:12px; font-weight:700; color:var(--ink); margin:0 0 6px;">Faltas na reunião de ${esc(fmtPeriodoCurto(p))}${p.tipo ? ` · ${esc(p.tipo)}` : ""}</p>
+              <div class="list-col">
+                ${itens.map(m => {
+                  const j = m.justificativa && m.justificativa.reuniaoId === r.id ? m.justificativa : null;
+                  const chave = p.id + ":" + m.id;
+                  return j ? `
+                  <div class="row-card" style="gap:10px;">
+                    <span style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:13px; min-width:0;">
+                      <b>${esc(nomeAusente(m))}</b>
+                      ${pillHtml("Justificativa: " + j.decisao, JUSTIFICATIVA_TONE[j.decisao])}
+                      ${j.motivo ? `<span style="color:var(--ink-soft);">${esc(j.motivo)}</span>` : ""}
+                    </span>
+                    <button class="btn-icon" data-just-desfazer="${r.id}:${p.id}:${m.id}" title="Desfazer deliberação">${icon("x", 13)}</button>
+                  </div>` : `
+                  <div class="row-card" style="flex-wrap:wrap; gap:8px;">
+                    <b style="font-size:13px;">${esc(nomeAusente(m))}</b>
+                    <span style="display:flex; gap:6px; align-items:center; flex:1; min-width:240px;">
+                      <input style="font-size:12px;" placeholder="Motivo apresentado (opcional)" data-just-motivo="${chave}" value="${esc(justificativaDraft[chave] || "")}">
+                      ${JUSTIFICATIVA_DECISOES.map(d => `<button class="btn btn-sm" style="white-space:nowrap;" data-just-decidir="${r.id}:${p.id}:${m.id}:${d}">${esc(d)}</button>`).join("")}
+                    </span>
+                  </div>`;
+                }).join("")}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+    function printJustificativas(r){
+      const grupos = ausenciasParaJustificar(r);
+      const rows = grupos.flatMap(({ reuniao: p, itens }) => itens.map(m => {
+        const j = m.justificativa && m.justificativa.reuniaoId === r.id ? m.justificativa : null;
+        return `<tr><td>${esc(nomeAusente(m))}</td><td>${esc(fmtPeriodoCurto(p))}</td><td>${j ? esc(j.decisao) : "Pendente"}</td><td>${j ? esc(j.motivo || "") : ""}</td></tr>`;
+      })).join("");
+      printDoc(`Justificativas de ausência — reunião de ${fmtPeriodoCurto(r)}`, `
+        <table class="print-table"><thead><tr><th>Nome</th><th>Faltou em</th><th>Situação</th><th>Motivo</th></tr></thead><tbody>${rows}</tbody></table>
+      `, { watermark: true });
+    }
+
     const SUB_REUNIAO = [
       { id: "presenca", label: "Presença" },
+      { id: "justificativas", label: "Justificativas" },
       { id: "documentos", label: "Documentos" },
       { id: "comissoes", label: "Comissões" },
       { id: "eleicao", label: "Eleição" },
@@ -2902,7 +3000,7 @@
       const numComissoes = (r.comissoes || []).length;
       const numEleicoes = (r.eleicoes || []).length;
       const numNomeacoes = (r.nomeacoes || []).length;
-      const contagem = { presenca: null, documentos: numDocs || null, comissoes: numComissoes || null, eleicao: numEleicoes || null, nomeacoes: numNomeacoes || null,
+      const contagem = { presenca: null, justificativas: numPendentes(r) || null, documentos: numDocs || null, comissoes: numComissoes || null, eleicao: numEleicoes || null, nomeacoes: numNomeacoes || null,
         designacoes: (r.designacoes || []).length || null, registros: (r.registros || []).length || null };
       return `
         <div class="acc-card">
@@ -2929,6 +3027,7 @@
               ${abas.map(s => `<button class="btn btn-sm ${sub===s.id?"btn-primary":""}" data-subtab-r="${r.id}:${s.id}">${esc(s.label)}${contagem[s.id] ? ` (${contagem[s.id]})` : ""}</button>`).join("")}
             </div>
             ${sub === "presenca" ? presencaHtml(r) : ""}
+            ${sub === "justificativas" ? `<div style="margin-top:12px;">${justificativasHtml(r)}</div>` : ""}
             ${sub === "documentos" ? documentosHtml(r) : ""}
             ${sub === "comissoes" ? `<div style="margin-top:12px;">${comissoesHtml(r)}</div>` : ""}
             ${sub === "eleicao" ? `<div style="margin-top:12px;">${eleicaoHtml(r)}</div>` : ""}
@@ -3017,6 +3116,16 @@
           subTabReuniao[rid] = sub;
           renderActiveTab();
         }));
+        container.querySelectorAll("[data-just-motivo]").forEach(el => el.addEventListener("input", e => { justificativaDraft[el.getAttribute("data-just-motivo")] = e.target.value; }));
+        container.querySelectorAll("[data-just-decidir]").forEach(el => el.addEventListener("click", () => {
+          const [rid, pid, mid, decisao] = el.getAttribute("data-just-decidir").split(":");
+          deliberarJustificativa(rid, pid, mid, decisao);
+        }));
+        container.querySelectorAll("[data-just-desfazer]").forEach(el => el.addEventListener("click", () => {
+          const [rid, pid, mid] = el.getAttribute("data-just-desfazer").split(":");
+          deliberarJustificativa(rid, pid, mid, "");
+        }));
+        container.querySelectorAll("[data-just-print]").forEach(el => el.addEventListener("click", () => printJustificativas(getReuniao(el.getAttribute("data-just-print")))));
         container.querySelectorAll("[data-remove-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); removeReuniao(el.getAttribute("data-remove-r")); }));
         container.querySelectorAll("[data-print-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); printAttendance(list.find(r => r.id === el.getAttribute("data-print-r"))); }));
         container.querySelectorAll("[data-print-badges-r]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); imprimirEtiquetas(list.find(r => r.id === el.getAttribute("data-print-badges-r"))); }));
