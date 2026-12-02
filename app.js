@@ -1259,7 +1259,7 @@
   ];
 
   function allComissoes(){
-    return (STATE.reunioes || []).flatMap(r => (r.comissoes || []).map(c => ({ id: c.id, nome: c.nome, membros: c.membros, reuniaoData: r.data, reuniaoTipo: r.tipo })));
+    return (STATE.reunioes || []).flatMap(r => (r.comissoes || []).map(c => ({ id: c.id, nome: c.nome, membros: c.membros, reuniaoId: r.id, reuniaoData: r.data, reuniaoTipo: r.tipo })));
   }
 
   /* -- membros efetivos, em âmbito geral do presbitério (não apenas de
@@ -1957,10 +1957,17 @@
                 ${reunioes.map(r => `<option value="${r.id}" ${doc.reuniaoId === r.id ? "selected" : ""}>Reunião ${esc(fmtPeriodoCurto(r))}</option>`).join("")}
               </select>
               ${doc.tipo !== "Saída" ? `
-              <select style="width:auto;" data-comissao="${doc.id}">
-                <option value="">Vincular comissão...</option>
-                ${comissoesTodas.map(c => `<option value="${c.id}" ${doc.comissaoId === c.id ? "selected" : ""}>${esc(c.nome)} — ${fmtDate(c.reuniaoData)}</option>`).join("")}
-              </select>` : ""}
+              ${(() => {
+                /* Comissões nascem e morrem na reunião: só faz sentido
+                   oferecer as da reunião à qual o documento está vinculado. */
+                const daReuniao = comissoesTodas.filter(c => doc.reuniaoId && c.reuniaoId === doc.reuniaoId);
+                if (!doc.reuniaoId) return `<select style="width:auto;" disabled title="Vincule o documento a uma reunião antes"><option>Vincule uma reunião primeiro</option></select>`;
+                if (daReuniao.length === 0) return `<select style="width:auto;" disabled title="Cadastre as comissões na aba Reuniões"><option>Nenhuma comissão nesta reunião</option></select>`;
+                return `<select style="width:auto;" data-comissao="${doc.id}">
+                  <option value="">Vincular comissão...</option>
+                  ${daReuniao.map(c => `<option value="${c.id}" ${doc.comissaoId === c.id ? "selected" : ""}>${esc(c.nome)}</option>`).join("")}
+                </select>`;
+              })()}` : ""}
             </div>
 
             <div style="margin-bottom:14px;">
@@ -2018,12 +2025,29 @@
       });
       renderActiveTab();
     }
+    /* Ao trocar a reunião, a comissão antiga (de outra reunião) deixa de
+       valer — senão o documento fica apontando para uma comissão que não
+       existe na reunião nova. */
+    function patchReuniao(doc, reuniaoId){
+      const patch = { reuniaoId };
+      if (doc.comissaoId){
+        const c = allComissoes().find(x => x.id === doc.comissaoId);
+        if (!c || c.reuniaoId !== reuniaoId) patch.comissaoId = "";
+      }
+      return patch;
+    }
+    /* Reunião comum a todos os selecionados (ou "" se divergem/faltam):
+       a vinculação de comissão em massa só é possível nesse caso. */
+    function reuniaoComumSelecionados(){
+      const ids = new Set(Array.from(selecionados).map(id => (docs().find(d => d.id === id) || {}).reuniaoId || ""));
+      return ids.size === 1 ? Array.from(ids)[0] : "";
+    }
     function aplicarReuniaoEmMassa(reuniaoId){
       if (!reuniaoId || selecionados.size === 0) return;
       const r = (STATE.reunioes || []).find(x => x.id === reuniaoId);
       selecionados.forEach(id => {
         const doc = docs().find(d => d.id === id);
-        if (doc) logar(doc, `Encaminhado à reunião de ${r ? fmtPeriodoCurto(r) : "—"} (ação em massa)`, { reuniaoId });
+        if (doc) logar(doc, `Encaminhado à reunião de ${r ? fmtPeriodoCurto(r) : "—"} (ação em massa)`, patchReuniao(doc, reuniaoId));
       });
       renderActiveTab();
     }
@@ -2032,7 +2056,7 @@
       const c = allComissoes().find(x => x.id === comissaoId);
       selecionados.forEach(id => {
         const doc = docs().find(d => d.id === id);
-        if (doc) logar(doc, `Encaminhado à ${c ? c.nome : "comissão"} para análise (ação em massa)`, { comissaoId });
+        if (doc && c && doc.reuniaoId === c.reuniaoId) logar(doc, `Encaminhado à ${c ? c.nome : "comissão"} para análise (ação em massa)`, { comissaoId });
       });
       renderActiveTab();
     }
@@ -2054,6 +2078,8 @@
         const idsVisiveis = new Set(list.map(d => d.id));
         Array.from(selecionados).forEach(id => { if (!idsVisiveis.has(id)) selecionados.delete(id); });
         const todosVisiveisSelecionados = list.length > 0 && list.every(d => selecionados.has(d.id));
+        // comissão escolhida em massa só vale se for da reunião comum aos selecionados
+        if (bulkComissao){ const rc = reuniaoComumSelecionados(); if (!comissoesTodas.some(c => c.id === bulkComissao && c.reuniaoId === rc)) bulkComissao = ""; }
 
         container.innerHTML = `
           <div class="section">
@@ -2133,10 +2159,16 @@
               </span>
               ${rot.isSaida ? "" : `
               <span style="display:flex; align-items:center; gap:5px;">
-                <select style="width:auto;" id="bulk-comissao">
+                ${(() => {
+                  const rc = reuniaoComumSelecionados();
+                  const daReuniao = rc ? comissoesTodas.filter(c => c.reuniaoId === rc) : [];
+                  if (!rc) return `<select style="width:auto;" id="bulk-comissao" disabled title="Os documentos selecionados precisam estar vinculados à mesma reunião"><option>Comissão: selecione docs da mesma reunião</option></select>`;
+                  if (daReuniao.length === 0) return `<select style="width:auto;" id="bulk-comissao" disabled><option>Nenhuma comissão nesta reunião</option></select>`;
+                  return `<select style="width:auto;" id="bulk-comissao">
                   <option value="">Vincular comissão...</option>
-                  ${comissoesTodas.map(c => `<option value="${c.id}" ${bulkComissao===c.id?"selected":""}>${esc(c.nome)} — ${fmtDate(c.reuniaoData)}</option>`).join("")}
-                </select>
+                  ${daReuniao.map(c => `<option value="${c.id}" ${bulkComissao===c.id?"selected":""}>${esc(c.nome)}</option>`).join("")}
+                </select>`;
+                })()}
                 <button class="btn btn-sm" id="bulk-comissao-aplicar" ${bulkComissao?"":"disabled"}>Aplicar</button>
               </span>`}
               <button class="btn btn-sm" id="bulk-limpar" style="margin-left:auto;">${icon("x", 12)} Limpar seleção</button>
@@ -2219,7 +2251,7 @@
         container.querySelectorAll("[data-reuniao]").forEach(el => el.addEventListener("change", e => {
           const doc = docs().find(d => d.id === el.getAttribute("data-reuniao"));
           const r = reunioes.find(x => x.id === e.target.value);
-          logar(doc, `Encaminhado à reunião de ${r ? fmtPeriodoCurto(r) : "—"}`, { reuniaoId: e.target.value });
+          logar(doc, `Encaminhado à reunião de ${r ? fmtPeriodoCurto(r) : "—"}`, patchReuniao(doc, e.target.value));
         }));
         container.querySelectorAll("[data-comissao]").forEach(el => el.addEventListener("change", e => {
           const doc = docs().find(d => d.id === el.getAttribute("data-comissao"));
