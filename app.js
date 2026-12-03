@@ -146,6 +146,32 @@
     });
   }
 
+  /* Pergunta com várias respostas: opcoes = [{ valor, rotulo, principal }].
+     Resolve com o valor escolhido, ou null se fechar/cancelar. */
+  function choiceModal(message, opcoes){
+    return new Promise(resolve => {
+      const root = document.getElementById("modal-root");
+      if (!root){ resolve(null); return; }
+      let resolvido = false;
+      function finalizar(v){ if (resolvido) return; resolvido = true; root.innerHTML = ""; resolve(v); }
+      root.innerHTML = `
+        <div class="modal-backdrop" id="modal-backdrop">
+          <div class="modal-box modal-box-sm" id="modal-box">
+            <div class="modal-msg">${esc(message)}</div>
+            <div class="modal-actions" style="flex-wrap:wrap;">
+              <button class="btn" id="modal-cancel">Cancelar</button>
+              ${opcoes.map((o, ix) => `<button class="btn ${o.principal ? "btn-primary" : ""}" data-modal-opcao="${ix}">${esc(o.rotulo)}</button>`).join("")}
+            </div>
+          </div>
+        </div>
+      `;
+      document.getElementById("modal-backdrop").addEventListener("click", () => finalizar(null));
+      document.getElementById("modal-box").addEventListener("click", e => e.stopPropagation());
+      document.getElementById("modal-cancel").addEventListener("click", () => finalizar(null));
+      root.querySelectorAll("[data-modal-opcao]").forEach(b => b.addEventListener("click", () => finalizar(opcoes[Number(b.getAttribute("data-modal-opcao"))].valor)));
+    });
+  }
+
   function alertModal(message){
     return new Promise(resolve => {
       const root = document.getElementById("modal-root");
@@ -1456,7 +1482,7 @@
      histórico das reuniões (é a mesma pessoa; as etiquetas buscam pelo
      nome). Sem isso o nome antigo vira "pastor excluído". Grava só as
      fatias que mudaram. */
-  function renomearPessoa(antigo, novo){
+  function renomearPessoa(antigo, novo, grupos = ["Ministros"]){
     if (!antigo || !novo || antigo === novo) return;
     const t = x => x === antigo ? novo : x;
     const lista = arr => [...new Set((arr || []).map(t))];
@@ -1465,7 +1491,7 @@
     const gravar = (key, valor) => { if (JSON.stringify(valor) !== JSON.stringify(STATE[key])) setSlice(key, valor); };
     gravar("reunioes", (STATE.reunioes || []).map(r => ({
       ...r,
-      membros: (r.membros || []).map(m => m.nome === antigo && m.grupo === "Ministros" ? { ...m, nome: novo } : m),
+      membros: (r.membros || []).map(m => m.nome === antigo && grupos.includes(m.grupo) ? { ...m, nome: novo } : m),
       comissoes: (r.comissoes || []).map(comissao),
       eleicoes: comNome(r.eleicoes),
       nomeacoes: comNome(r.nomeacoes),
@@ -3952,6 +3978,39 @@
       setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, cpfs: { ...(i.cpfs || {}), [nome]: fmtCPF(cpf) } } : i));
     }
     function setRepresentante(id, nome){ setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, representante: nome } : i)); }
+    /* Corrigir o nome de um presbítero (mesma pessoa): troca na igreja
+       (representante/suplente e CPF) e em reuniões e órgãos. */
+    async function renomearPresbitero(igrejaId, antigo, novo){
+      novo = (novo || "").trim();
+      if (!antigo || !novo || antigo === novo){ renderActiveTab(); return false; }
+      if (membrosEfetivosGlobais().includes(novo)){
+        await alertModal(`"${novo}" já está cadastrado como membro efetivo (pastor ou presbítero). Como reuniões e comissões são ligadas pelo nome, duas pessoas com o mesmo nome se misturariam. Use um nome diferente.`);
+        renderActiveTab(); return false;
+      }
+      setSlice("igrejas", igrejas().map(i => {
+        if (i.id !== igrejaId) return i;
+        const cpfs = { ...(i.cpfs || {}) };
+        if (antigo in cpfs){ cpfs[novo] = cpfs[antigo]; delete cpfs[antigo]; }
+        return { ...i, representante: i.representante === antigo ? novo : i.representante, suplentes: (i.suplentes || []).map(x => x === antigo ? novo : x), cpfs };
+      }));
+      renomearPessoa(antigo, novo, ["Igrejas"]);
+      return true;
+    }
+    /* Mudar o texto do representante pode ser correção do nome ou outro
+       presbítero assumindo: pergunta qual dos dois. */
+    async function mudarRepresentante(id, nome){
+      nome = (nome || "").trim();
+      const ig = igrejas().find(i => i.id === id);
+      const antigo = ig && (ig.representante || "").trim();
+      if (!antigo || !nome || antigo === nome){ setRepresentante(id, nome); return; }
+      const escolha = await choiceModal(`O representante era "${antigo}" e agora está "${nome}". O que aconteceu?`, [
+        { valor: "outro", rotulo: "Outro presbítero assumiu" },
+        { valor: "corrigir", rotulo: "Corrigi o nome (mesma pessoa)", principal: true },
+      ]);
+      if (escolha === "corrigir") renomearPresbitero(id, antigo, nome);
+      else if (escolha === "outro") setRepresentante(id, nome);
+      else renderActiveTab();
+    }
     function addSuplente(id){
       const nome = (suplenteDraft[id] || "").trim();
       if (!nome) return;
@@ -4185,7 +4244,7 @@
                   <div class="list-col" style="margin-bottom:8px;">
                     ${(i.suplentes||[]).length === 0 ? '<span class="empty-note" style="margin:0;">Nenhum suplente indicado.</span>' : (i.suplentes||[]).map((s, sidx) => `
                       <div style="display:grid; grid-template-columns:1fr 150px auto; gap:8px; align-items:center; font-size:12.5px;">
-                        <span>${esc(s)}</span>
+                        <input style="font-size:12.5px; padding:4px 8px;" title="Corrigir o nome do suplente" data-suplente-nome="${i.id}:${sidx}" value="${esc(s)}">
                         ${cpfInputHtml(`data-cpf-presb="${i.id}|${esc(s)}"`, (i.cpfs || {})[s], "font-size:12px; padding:4px 8px;")}
                         <button class="btn-icon" data-suplente-remove="${i.id}:${sidx}" title="Remover suplente">${icon("x", 12)}</button>
                       </div>
@@ -4215,7 +4274,17 @@
         renderActiveTab();
       }));
       container.querySelectorAll("[data-representante]").forEach(el => {
-        el.addEventListener("change", e => setRepresentante(el.getAttribute("data-representante"), e.target.value));
+        el.addEventListener("change", e => mudarRepresentante(el.getAttribute("data-representante"), e.target.value));
+        el.addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
+      });
+      container.querySelectorAll("[data-suplente-nome]").forEach(el => {
+        el.addEventListener("change", e => {
+          const [id, idx] = el.getAttribute("data-suplente-nome").split(":");
+          const ig = igrejas().find(i => i.id === id);
+          const antigo = ig && (ig.suplentes || [])[Number(idx)];
+          if (!e.target.value.trim()){ renderActiveTab(); return; }
+          renomearPresbitero(id, antigo, e.target.value);
+        });
         el.addEventListener("keydown", e => { if (e.key === "Enter") e.target.blur(); });
       });
       container.querySelectorAll("[data-suplente-input]").forEach(el => {
