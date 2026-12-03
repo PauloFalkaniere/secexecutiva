@@ -1482,6 +1482,16 @@
     return { pastores, igrejas, sinodo: sinodo ? tituloCapitalizado(sinodo) : "", endereco, cnpj: cnpjCab };
   }
 
+  /* Ordem de exibição dos membros de uma comissão: pastores primeiro,
+     depois presbíteros, cada grupo em ordem alfabética (sem contar o
+     "Rev."/"Presb."). Devolve também o índice original de cada nome,
+     que é o que os botões de remover usam. */
+  function ordemComissao(nomes, r){
+    const ehPastor = n => (STATE.pastores || []).some(p => p.nome === n) || !!(r && r.membros.some(m => m.grupo === "Ministros" && m.nome === n));
+    return (nomes || []).map((nome, i) => ({ nome, i, pastor: ehPastor(nome) }))
+      .sort((a, b) => (b.pastor - a.pastor) || chavePessoa(a.nome).localeCompare(chavePessoa(b.nome), "pt-BR"));
+  }
+
   /* -- CPF: guardado formatado (000.000.000-00). Pastores têm o campo
      p.cpf; presbíteros (representante e suplentes, que são só nomes no
      cadastro da igreja) ficam em i.cpfs = { nome: cpf }. -- */
@@ -2843,10 +2853,11 @@
         <div class="lp-reuniao"><b>${esc(titulo)}</b><br><i>${esc(realizada)}</i></div>`;
       const tabela = (rotulo, linhas, brancas, numerados = linhas.length) => `
         <table class="lp-table">
+          <colgroup><col style="width:7%;"><col style="width:53%;"><col style="width:40%;"></colgroup>
           <thead>
             <tr><td colspan="3" class="lp-th-head">${cabecalho}</td></tr>
             <tr><th colspan="3" class="lp-titulo">LISTA DE PRESENÇA</th></tr>
-            <tr><th style="width:7%;">Nº</th><th style="width:56%;">${esc(rotulo)}</th><th>ASSINATURA</th></tr>
+            <tr class="lp-cols"><th style="width:7%;">Nº</th><th style="width:53%;">${esc(rotulo)}</th><th style="width:40%;">ASSINATURA</th></tr>
           </thead>
           <tbody>
             ${linhas.map((html, i) => `<tr><td class="lp-num">${i < numerados ? dd(i + 1) : ""}</td><td>${html}</td><td></td></tr>`).join("")}
@@ -2873,9 +2884,9 @@
 
       const area = document.getElementById("print-area");
       area.innerHTML = `<div class="print-page lp">
-        ${tabela("MEMBROS (PASTORES)", pastores, 2)}
+        ${tabela("MEMBROS (PASTORES)", pastores, Math.max(0, Math.min(2, 18 - pastores.length)))}
         <div class="lp-quebra"></div>
-        ${tabela("MEMBROS (IGREJAS)", igrejas, 2)}
+        ${tabela("MEMBROS (IGREJAS)", igrejas, Math.max(0, Math.min(2, 10 - igrejas.length)))}
         <div class="lp-quebra"></div>
         ${tabela(outros.some(x => !/Visitante/.test(x)) && r.membros.some(m => m.grupo === "ExOfficio" || m.grupo === "Correspondentes") ? "VISITANTES E DEMAIS MEMBROS" : "VISITANTES", visitantes, 0, outros.length)}
       </div>`;
@@ -2929,7 +2940,7 @@
                   <button class="btn-icon" data-comissao-remove="${r.id}:${c.id}">${icon("trash", 13)}</button>
                 </div>
                 <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px;">
-                  ${c.membros.map((m, i) => `
+                  ${ordemComissao(c.membros, r).map(({ nome: m, i }) => `
                     <span title="${presentes.has(m) ? "Presente" : "Ausente / sem presença registrada"}" style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(${presentes.has(m) ? "--green-soft" : "--seal-soft"}); color:var(${presentes.has(m) ? "--green" : "--seal"}); padding:3px 7px; border-radius:999px;">
                       ${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-comissao-membro-remove="${r.id}:${c.id}:${i}">${icon("x", 10)}</span>
                     </span>
@@ -2945,11 +2956,11 @@
                 <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
                   <select style="font-size:11px;" data-comissao-relator="${r.id}:${c.id}">
                     <option value="">Relator...</option>
-                    ${c.membros.map(m => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                    ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
                   </select>
                   <select style="font-size:11px;" data-comissao-subrelator="${r.id}:${c.id}">
                     <option value="">Sub-relator...</option>
-                    ${c.membros.map(m => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                    ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
                   </select>
                 </div>` : ""}
               </div>
@@ -4702,7 +4713,7 @@
                 </span>
               </div>
               <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px;">
-                ${c.membros.map((m, i) => `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:999px;">${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-perm-membro-remove="${c.id}:${i}">${icon("x", 10)}</span></span>`).join("")}
+                ${ordemComissao(c.membros).map(({ nome: m, i }) => `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:999px;">${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-perm-membro-remove="${c.id}:${i}">${icon("x", 10)}</span></span>`).join("")}
                 ${c.membros.length === 0 ? '<span class="empty-note" style="margin:0;">Nenhum membro ainda.</span>' : ""}
               </div>
               <div style="display:flex; gap:6px; margin-bottom:8px;">
@@ -4716,11 +4727,11 @@
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:8px;">
                 <select style="font-size:11px;" data-perm-relator="${c.id}">
                   <option value="">Relator...</option>
-                  ${c.membros.map(m => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                  ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
                 </select>
                 <select style="font-size:11px;" data-perm-subrelator="${c.id}">
                   <option value="">Sub-relator...</option>
-                  ${c.membros.map(m => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                  ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
                 </select>
               </div>` : ""}
               <input style="font-size:11.5px;" placeholder="Observações (assunto entregue pelo plenário, prazo, etc.)" data-perm-obs="${c.id}" value="${esc(c.observacoes || "")}">
@@ -4809,7 +4820,7 @@
                 </span>
               </div>
               <div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:7px;">
-                ${c.membros.map((m, i) => `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:999px;">${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-esp-membro-remove="${c.id}:${i}">${icon("x", 10)}</span></span>`).join("")}
+                ${ordemComissao(c.membros).map(({ nome: m, i }) => `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; background:var(--green-soft); color:var(--green); padding:3px 7px; border-radius:999px;">${esc(m)}${c.relator===m?" (relator)":c.subrelator===m?" (subrelator)":""} <span style="cursor:pointer;" data-esp-membro-remove="${c.id}:${i}">${icon("x", 10)}</span></span>`).join("")}
                 ${c.membros.length === 0 ? '<span class="empty-note" style="margin:0;">Nenhum membro ainda (mín. 3 ministros e 2 presbíteros).</span>' : ""}
               </div>
               <div style="display:flex; gap:6px; margin-bottom:8px;">
@@ -4823,11 +4834,11 @@
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:8px;">
                 <select style="font-size:11px;" data-esp-relator="${c.id}">
                   <option value="">Relator...</option>
-                  ${c.membros.map(m => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                  ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.relator===m?"selected":""}>${esc(m)}</option>`).join("")}
                 </select>
                 <select style="font-size:11px;" data-esp-subrelator="${c.id}">
                   <option value="">Sub-relator...</option>
-                  ${c.membros.map(m => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
+                  ${ordemComissao(c.membros).map(({ nome: m }) => `<option value="${esc(m)}" ${c.subrelator===m?"selected":""}>${esc(m)}</option>`).join("")}
                 </select>
               </div>` : ""}
               <input style="font-size:11.5px;" placeholder="Poderes / assunto a tratar em definitivo" data-esp-atrib="${c.id}" value="${esc(c.atribuicao || "")}">
