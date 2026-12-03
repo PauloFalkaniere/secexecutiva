@@ -3711,6 +3711,12 @@
     let mostrarTransferidos = false;
     const igrejas = () => STATE.igrejas || [];
     const candidatos = () => STATE.candidatos || [];
+    /* Listas do cadastro sempre em ordem alfabética (só na exibição; a
+       ordem gravada não importa). Ignora acentos e títulos (Rev., Pb.) e
+       o prefixo "Igreja Presbiteriana"/"IP". */
+    const porNomePessoa = (a, b) => chavePessoa(a.nome || "").localeCompare(chavePessoa(b.nome || ""), "pt-BR") || (a.nome || "").localeCompare(b.nome || "", "pt-BR");
+    const porNomeIgreja = (a, b) => chaveIgreja(a.nome || "").localeCompare(chaveIgreja(b.nome || ""), "pt-BR") || (a.nome || "").localeCompare(b.nome || "", "pt-BR");
+    const igrejasOrdenadas = () => igrejas().slice().sort(porNomeIgreja);
 
     /* -- pastores -- */
     function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), camposDoStatus({ id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) })]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
@@ -3857,7 +3863,7 @@
     }
 
     function renderPastores(container){
-      const list = pastoresAtivos(); const igr = igrejas();
+      const list = pastoresAtivos().slice().sort(porNomePessoa); const igr = igrejasOrdenadas();
       const transferidos = pastores().filter(p => p.status === "Transferido")
         .sort((a, b) => ((b.transferencia && b.transferencia.data) || "").localeCompare((a.transferencia && a.transferencia.data) || ""));
       const orfaos = pastoresOrfaos();
@@ -3968,7 +3974,7 @@
     }
 
     function renderIgrejas(container){
-      const list = igrejas(); const past = pastores();
+      const list = igrejasOrdenadas(); const past = pastores();
       container.innerHTML = `
         <div style="display:grid; grid-template-columns:2fr 1fr 170px auto; gap:8px; margin-bottom:14px;">
           <input placeholder="Nome da igreja (ex.: IP de...)" id="i-nome" value="${esc(formIgreja.nome)}">
@@ -4082,7 +4088,7 @@
     }
 
     function renderCandidatos(container){
-      const list = candidatos(); const igr = igrejas();
+      const list = candidatos(); const igr = igrejasOrdenadas();
       const pastoresNomes = pastoresAtivos().map(p => p.nome);
       container.innerHTML = `
         <div style="display:grid; grid-template-columns:1.6fr 1.3fr 1.3fr 1fr auto; gap:8px; margin-bottom:14px;">
