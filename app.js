@@ -1253,12 +1253,16 @@
      e designação (Art. 33/34); "Cedido" tem só a instituição (Art. 37);
      Em licença, Jubilado e Em disciplina não têm igreja nem designação.
      "Transferido" é o arquivo (sai pelo modal de transferência). */
-  const STATUS_PASTOR = ["Ativo", "Cedido", "Em licença", "Jubilado", "Em disciplina", "Transferido"];
-  const STATUS_TONE = { "Ativo": "green", "Cedido": "gold", "Em licença": "gold", "Jubilado": "muted", "Em disciplina": "seal", "Transferido": "seal" };
+  const STATUS_PASTOR = ["Ativo", "Sem campo", "Cedido", "Em licença", "Jubilado", "Em disciplina", "Transferido"];
+  const STATUS_TONE = { "Ativo": "green", "Sem campo": "gold", "Cedido": "gold", "Em licença": "gold", "Jubilado": "muted", "Em disciplina": "seal", "Transferido": "seal" };
   const STATUS_INFO = {
     "Ativo": { igreja: true, designacao: true },
     "Cedido": { extraField: "cedidoPara", extraLabel: "Instituição para a qual foi cedido (Art. 37)" },
+    /* Sem campo: sem igreja nem designação, mas com a data em que foi
+       posto nesse status (obrigatória; se vier vazia, assume hoje). */
+    "Sem campo": { extraField: "semCampoDesde", extraLabel: "Sem campo desde", tipo: "date" },
   };
+  function hojeLocal(){ const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; }
   /* Ajusta um pastor ao status: zera os campos que o status fecha. */
   function camposDoStatus(p){
     const info = STATUS_INFO[p.status] || {};
@@ -1267,6 +1271,8 @@
     if (!info.designacao){ out.designacao = ""; out.campoAtuacao = ""; out.agenciaMissionaria = ""; }
     else if (!DESIGNACOES_PASTOR.includes(out.designacao)) out.designacao = "Pastor Efetivo";
     if (info.extraField !== "cedidoPara") out.cedidoPara = "";
+    if (info.extraField !== "semCampoDesde") out.semCampoDesde = "";
+    else if (!out.semCampoDesde) out.semCampoDesde = hojeLocal();
     return out;
   }
   /* Registros antigos: "Licenciado" virou "Em licença", "Emérito" virou
@@ -3801,7 +3807,7 @@
       if (status === "Transferido"){ transferirPastor(id); return; }
       setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, status }) : p));
     }
-    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", status:p.status||"Ativo", igreja:p.igreja||"", designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
+    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", status:p.status||"Ativo", igreja:p.igreja||"", designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"", semCampoDesde:p.semCampoDesde||"" }; renderActiveTab(); }
     function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) }) : p)); }
     function cancelEditPastor(){ editingPastorId = null; renderActiveTab(); }
 
@@ -3853,6 +3859,7 @@
       const st = STATUS_INFO[values.status || "Ativo"] || {};
       const info = st.extraField ? st : (st.designacao ? DESIGNACAO_INFO[values.designacao] : null);
       if (!info || !info.extraField) return "";
+      if (info.tipo === "date") return `<label class="field-label" style="margin-top:8px; display:flex; align-items:center; gap:8px;">${esc(info.extraLabel)} <input type="date" style="width:auto;" data-${prefix}-extra="${info.extraField}" value="${esc(values[info.extraField] || hojeLocal())}"></label>`;
       return `<input style="margin-top:8px;" placeholder="${esc(info.extraLabel)}" data-${prefix}-extra="${info.extraField}" value="${esc(values[info.extraField] || "")}">`;
     }
     function camposStatusHtml(values, attrIgreja, attrDesig, igr){
@@ -3915,7 +3922,7 @@
               <div style="padding-left:34px; margin-top:5px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                 ${(p.status || "Ativo") === "Ativo" ? pillHtml(p.designacao || "Pastor Efetivo", "muted") : pillHtml(p.status, STATUS_TONE[p.status] || "muted")}
                 <span style="font-size:11.5px; color:${p.cpf && !cpfValido(p.cpf) ? "var(--seal)" : "var(--muted)"};">${p.cpf ? `CPF: <b style="color:inherit;">${esc(p.cpf)}</b>${cpfValido(p.cpf) ? "" : " (inválido)"}` : "sem CPF"}</span>
-                ${(() => { const st = STATUS_INFO[p.status || "Ativo"] || {}; const info = st.extraField ? st : (st.designacao ? DESIGNACAO_INFO[p.designacao] : null); return (info && info.extraField && p[info.extraField]) ? `<span style="font-size:11.5px; color:var(--muted);">${esc(info.extraLabel)}: <b style="color:var(--ink-soft);">${esc(p[info.extraField])}</b></span>` : ""; })()}
+                ${(() => { const st = STATUS_INFO[p.status || "Ativo"] || {}; const info = st.extraField ? st : (st.designacao ? DESIGNACAO_INFO[p.designacao] : null); return (info && info.extraField && p[info.extraField]) ? `<span style="font-size:11.5px; color:var(--muted);">${esc(info.extraLabel)}: <b style="color:var(--ink-soft);">${esc(info.tipo === "date" ? fmtDate(p[info.extraField]) : p[info.extraField])}</b></span>` : ""; })()}
               </div>
             </div>
           `).join("")}
