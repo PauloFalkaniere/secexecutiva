@@ -1274,8 +1274,11 @@
      suplentes das igrejas. Usado para restringir quem pode compor
      comissões permanentes/especiais e para os seletores de eleição e
      nomeação. -- */
+  /* Pastores transferidos ficam no cadastro (arquivo), mas não entram
+     em chamada, seletores, comissões nem cargos. */
+  function pastoresAtivos(){ return (STATE.pastores || []).filter(p => p.status !== "Transferido"); }
   function membrosEfetivosGlobais(){
-    const pastoresNomes = (STATE.pastores || []).map(p => p.nome).filter(Boolean);
+    const pastoresNomes = pastoresAtivos().map(p => p.nome).filter(Boolean);
     const presbiterosNomes = (STATE.igrejas || []).flatMap(i => [i.representante, ...(i.suplentes || [])]).filter(v => v && v.trim());
     return [...new Set([...pastoresNomes, ...presbiterosNomes])];
   }
@@ -1342,9 +1345,9 @@
       .forEach(c => v.push(`Recompor ${c.nome}: substituir ${nome}${papel(c)}`));
     return v;
   }
-  function limparNome(nome){
+  function limparNome(nome, criarTarefas = true){
     const ainda = membrosEfetivosGlobais().includes(nome);
-    const vagas = vagasDoNome(nome);
+    const vagas = criarTarefas ? vagasDoNome(nome) : [];
     if (vagas.length){
       const existentes = new Set((STATE.tarefas || []).filter(t => t.status !== "Concluído").map(t => t.titulo));
       const novas = vagas.filter(t => !existentes.has(t)).map(titulo => ({ id: uid(), status: "Pendente", titulo, responsavel: "", prazo: "" }));
@@ -1374,6 +1377,109 @@
     const nomes = new Set();
     (STATE.reunioes || []).forEach(r => r.membros.forEach(m => { if (m.grupo === "Ministros" && m.nome && !atuais.has(m.nome)) nomes.add(m.nome); }));
     return [...nomes].filter(n => ocorrenciasDoNome(n).length);
+  }
+
+  /* ============================================================
+     Importar lista de presença (.docx) para completar o cadastro.
+     Lê o arquivo no próprio navegador (nada é enviado para fora): o
+     .docx é um ZIP; descompactamos com DecompressionStream e lemos as
+     tabelas de word/document.xml e o cabeçalho (word/header*.xml).
+     ============================================================ */
+  async function lerZip(buf){
+    const dv = new DataView(buf), u8 = new Uint8Array(buf);
+    let eocd = -1;
+    for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--){ if (dv.getUint32(i, true) === 0x06054b50){ eocd = i; break; } }
+    if (eocd < 0) throw new Error("O arquivo não é um .docx válido.");
+    const total = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    const td = new TextDecoder();
+    const arquivos = {};
+    for (let n = 0; n < total; n++){
+      if (dv.getUint32(p, true) !== 0x02014b50) break;
+      const metodo = dv.getUint16(p + 10, true), tam = dv.getUint32(p + 20, true);
+      const lNome = dv.getUint16(p + 28, true), lExtra = dv.getUint16(p + 30, true), lCom = dv.getUint16(p + 32, true);
+      const local = dv.getUint32(p + 42, true);
+      const nome = td.decode(u8.subarray(p + 46, p + 46 + lNome));
+      arquivos[nome] = { metodo, tam, local };
+      p += 46 + lNome + lExtra + lCom;
+    }
+    return async nome => {
+      const a = arquivos[nome];
+      if (!a) return null;
+      const ini = a.local + 30 + dv.getUint16(a.local + 26, true) + dv.getUint16(a.local + 28, true);
+      const dados = u8.subarray(ini, ini + a.tam);
+      if (a.metodo === 0) return td.decode(dados);
+      const ds = new Blob([dados]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      return td.decode(await new Response(ds).arrayBuffer());
+    };
+  }
+  function textoCelulaDocx(el){
+    return Array.from(el.getElementsByTagNameNS("*", "p")).map(par => {
+      let t = "";
+      par.querySelectorAll("*").forEach(n => { if (n.localName === "t") t += n.textContent; else if (n.localName === "br") t += "\n"; else if (n.localName === "tab") t += " "; });
+      return t;
+    }).join("\n");
+  }
+  const soDig = v => String(v || "").replace(/\D/g, "");
+  function semAcento(v){ return String(v || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase(); }
+  function chavePessoa(v){ return semAcento(v).replace(/^\s*(rev(endo)?|presb(itero)?|pb|mis(sionario)?)\.?\s+/, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim(); }
+  function chaveIgreja(v){ return semAcento(v).replace(/igreja presbiteriana/g, "ip").replace(/\bi\.\s*p\.?/g, "ip").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim(); }
+  /* Procura um nome numa lista: igual, ou (se não houver) o único cujo
+     conjunto de palavras contém o outro e começa pela mesma palavra
+     ("Paulo Falkaniere" ↔ "Paulo Henrique Falkaniere Soares"). */
+  function acharPorNome(nome, lista, chave){
+    const k = chave(nome);
+    const exato = lista.filter(x => chave(x) === k);
+    if (exato.length === 1) return exato[0];
+    const tk = k.split(" ").filter(w => w.length > 2);
+    const parecidos = lista.filter(x => {
+      const tx = chave(x).split(" ").filter(w => w.length > 2);
+      if (!tx.length || !tk.length || tx[0] !== tk[0]) return false;
+      const [menor, maior] = tx.length <= tk.length ? [tx, tk] : [tk, tx];
+      return menor.length >= 2 && menor.every(w => maior.includes(w));
+    });
+    return parecidos.length === 1 ? parecidos[0] : null;
+  }
+  function tituloCapitalizado(v){
+    const minus = ["de", "da", "do", "das", "dos", "e"];
+    return String(v || "").toLowerCase().split(/\s+/).map((w, i) => i && minus.includes(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+  }
+  async function lerListaPresencaDocx(file){
+    const ler = await lerZip(await file.arrayBuffer());
+    const xml = await ler("word/document.xml");
+    if (!xml) throw new Error("Não encontrei o conteúdo do documento.");
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const pastores = [], igrejas = [];
+    Array.from(doc.getElementsByTagNameNS("*", "tbl")).forEach(tbl => {
+      let modo = null;
+      Array.from(tbl.children).filter(n => n.localName === "tr").forEach(tr => {
+        const cels = Array.from(tr.children).filter(n => n.localName === "tc").map(textoCelulaDocx);
+        const junto = cels.join(" ").toUpperCase();
+        if (/\(PASTORES\)/.test(junto)){ modo = "pastores"; return; }
+        if (/\(IGREJAS\)/.test(junto)){ modo = "igrejas"; return; }
+        if (/VISITANTES/.test(junto)){ modo = null; return; }
+        const txt = (cels[1] || "").trim();
+        if (!modo || !txt) return;
+        const linhas = txt.split("\n").map(l => l.trim()).filter(Boolean);
+        const cpfM = txt.match(/CPF[^0-9]*([\d.\-\s]{11,16})/i);
+        const cpf = cpfM && soDig(cpfM[1]).length === 11 ? fmtCPF(soDig(cpfM[1])) : "";
+        if (modo === "pastores") pastores.push({ nome: linhas[0], cpf });
+        else {
+          const cnpjM = txt.match(/CNPJ[^0-9]*([\d.\/\-]{14,22})/i);
+          const repM = txt.match(/Representante:\s*([^\n]+)/i);
+          const rep = repM ? repM[1].replace(/^\s*(presb(ítero|itero)?|pb)\.?\s+/i, "").trim() : "";
+          igrejas.push({ nome: linhas[0], cnpj: cnpjM ? cnpjM[1].trim() : "", representante: rep, cpf });
+        }
+      });
+    });
+    // cabeçalho: sínodo, endereço e CNPJ do presbitério
+    let cab = "";
+    for (let i = 1; i <= 6; i++){ const h = await ler(`word/header${i}.xml`); if (h) cab += "\n" + textoCelulaDocx(new DOMParser().parseFromString(h, "application/xml").documentElement); }
+    const linhasCab = cab.split("\n").map(l => l.trim()).filter(Boolean);
+    const sinodo = linhasCab.find(l => /^S[ÍI]NODO\b/i.test(l)) || "";
+    const endereco = linhasCab.find(l => /\d{5}-\d{3}/.test(l)) || "";
+    const cnpjCab = (cab.match(/CNPJ[^0-9\n]*([\d.\/\-]{14,22})/i) || [])[1] || "";
+    return { pastores, igrejas, sinodo: sinodo ? tituloCapitalizado(sinodo) : "", endereco, cnpj: cnpjCab };
   }
 
   /* -- CPF: guardado formatado (000.000.000-00). Pastores têm o campo
@@ -2465,7 +2571,7 @@
 
     function criar(){
       if (!novaData) return;
-      const pastores = STATE.pastores || [], igrejas = STATE.igrejas || [];
+      const pastores = pastoresAtivos(), igrejas = STATE.igrejas || [];
       const membros = [
         ...pastores.map(p => ({ id: uid(), nome: p.nome, grupo: "Ministros", presenca: "Ausente", presencas: {} })),
         ...igrejas.map(i => ({ id: uid(), nome: (i.representante && i.representante.trim()) ? i.representante.trim() : i.nome, grupo: "Igrejas", presenca: "Ausente", presencas: {}, igrejaId: i.id })),
@@ -2962,7 +3068,7 @@
       const list = r.designacoes || [];
       const draft = designacaoDraft[r.id] || (designacaoDraft[r.id] = { designacao: DESIGNACOES[0], ano: anoDesignacao(r), nome: "", local: "" });
       const { campo, rotulo } = localDesignacaoInfo(draft.designacao);
-      const pastoresNomes = (STATE.pastores || []).map(p => p.nome).filter(Boolean);
+      const pastoresNomes = pastoresAtivos().map(p => p.nome).filter(Boolean);
       const opcoesLocal = campo === "igreja" ? (STATE.igrejas || []).map(i => i.nome).filter(Boolean) : [];
       return `
         <div>
@@ -3539,25 +3645,80 @@
     let editingCandidatoId = null, editDraftCandidato = {};
 
     const pastores = () => STATE.pastores || [];
+    let mostrarTransferidos = false;
     const igrejas = () => STATE.igrejas || [];
     const candidatos = () => STATE.candidatos || [];
 
     /* -- pastores -- */
     function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), { id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) }]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
+    /* Excluir é só para cadastro feito por engano. Saída do pastor do
+       presbitério é pelo status "Transferido" (vai para o arquivo). */
     async function removePastor(id){
       const p = pastores().find(x => x.id === id);
       if (!p) return;
       const resto = pastores().filter(x => x.id !== id);
-      // simula a exclusão para saber onde o nome continuaria aparecendo
       const antes = STATE.pastores; STATE.pastores = resto;
       const onde = ocorrenciasDoNome(p.nome);
       STATE.pastores = antes;
-      const msg = `Excluir ${p.nome} do cadastro (transferência)?` + (onde.length
-        ? `\n\nEle também será retirado de:\n• ${onde.join("\n• ")}\n\nPara cada cargo ou comissão que ficar vago será criada uma tarefa de recomposição. Reuniões em que esteve presente continuam como estão (histórico).`
+      const msg = `Excluir ${p.nome} de vez?\n\nUse só para cadastro feito por engano. Se o pastor saiu do presbitério, mude o status para "Transferido": ele vai para o arquivo com o destino registrado e as vagas viram tarefas.` + (onde.length
+        ? `\n\nO nome também será retirado de:\n• ${onde.join("\n• ")}`
         : "");
       if (!(await confirmModal(msg))) return;
       setSlice("pastores", resto);
-      limparNome(p.nome);
+      limparNome(p.nome, false);
+    }
+    async function transferirPastor(id){
+      const p = pastores().find(x => x.id === id);
+      if (!p) return;
+      const dados = await transferenciaModal(p);
+      if (!dados){ renderActiveTab(); return; }
+      const historico = [...(p.historicoTransferencias || []), { ...dados, registradoEm: todayISO() }];
+      setSlice("pastores", pastores().map(x => x.id === id ? { ...x, status: "Transferido", transferencia: dados, historicoTransferencias: historico } : x));
+      limparNome(p.nome, true);
+      renderActiveTab();
+    }
+    function transferenciaModal(p){
+      return new Promise(resolve => {
+        const root = document.getElementById("modal-root");
+        if (!root){ resolve(null); return; }
+        // simula a transferência para saber de onde o nome vai sair
+        const orig = STATE.pastores;
+        STATE.pastores = orig.map(x => x.id === p.id ? { ...x, status: "Transferido" } : x);
+        const antes = ocorrenciasDoNome(p.nome);
+        STATE.pastores = orig;
+        root.innerHTML = `
+          <div class="modal-backdrop" id="modal-backdrop">
+            <div class="modal-box" id="modal-box" style="max-width:520px;">
+              <b style="font-size:14px;">Transferir ${esc(p.nome)}</b>
+              <label class="field-label" style="margin-top:12px;">Para onde foi (presbitério / concílio)</label>
+              <input id="tr-destino" placeholder="Ex.: Presbitério de Campinas" value="">
+              <div style="display:grid; grid-template-columns:160px 1fr; gap:8px; margin-top:10px;">
+                <label class="field-label" style="margin:0;">Data<input type="date" id="tr-data" value="${todayISO()}" style="margin-top:4px;"></label>
+                <label class="field-label" style="margin:0;">Referência (opcional)<input id="tr-ref" placeholder="Ex.: Doc. 012/2026, ata da reunião de..." style="margin-top:4px;"></label>
+              </div>
+              <p class="section-sub" style="margin:12px 0 0;">Ele sai da lista de pastores ativos e vai para o arquivo de transferidos.${antes.length ? ` Também sai de: ${esc(antes.join("; "))} — e cada vaga vira uma tarefa de recomposição.` : ""}</p>
+              <div class="modal-actions">
+                <button class="btn" id="modal-cancel">Cancelar</button>
+                <button class="btn btn-primary" id="modal-confirm">Transferir</button>
+              </div>
+            </div>
+          </div>`;
+        const fim = v => { root.innerHTML = ""; resolve(v); };
+        document.getElementById("modal-backdrop").addEventListener("click", () => fim(null));
+        document.getElementById("modal-box").addEventListener("click", e => e.stopPropagation());
+        document.getElementById("modal-cancel").addEventListener("click", () => fim(null));
+        document.getElementById("modal-confirm").addEventListener("click", () => {
+          const destino = document.getElementById("tr-destino").value.trim();
+          if (!destino){ document.getElementById("tr-destino").focus(); document.getElementById("tr-destino").style.borderColor = "var(--seal)"; return; }
+          fim({ destino, data: document.getElementById("tr-data").value || todayISO(), referencia: document.getElementById("tr-ref").value.trim() });
+        });
+        setTimeout(() => { const el = document.getElementById("tr-destino"); if (el) el.focus(); }, 0);
+      });
+    }
+    async function reintegrarPastor(id){
+      const p = pastores().find(x => x.id === id);
+      if (!p || !(await confirmModal(`Reintegrar ${p.nome} aos pastores ativos? (ex.: transferência registrada por engano ou retorno ao presbitério)`))) return;
+      setSlice("pastores", pastores().map(x => x.id === id ? { ...x, status: "Ativo", transferencia: null } : x));
     }
     async function limparOrfaos(){
       const nomes = pastoresOrfaos();
@@ -3567,7 +3728,10 @@
       nomes.forEach(limparNome);
       renderActiveTab();
     }
-    function setStatusPastor(id, status){ setSlice("pastores", pastores().map(p => p.id === id ? { ...p, status } : p)); }
+    function setStatusPastor(id, status){
+      if (status === "Transferido"){ transferirPastor(id); return; }
+      setSlice("pastores", pastores().map(p => p.id === id ? { ...p, status } : p));
+    }
     function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", igreja:p.igreja, designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
     function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? { ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) } : p)); }
     function cancelEditPastor(){ editingPastorId = null; renderActiveTab(); }
@@ -3576,7 +3740,7 @@
     // O pastor responsável de uma igreja não é mais um campo próprio dela:
     // é derivado do cadastro de ministros — os pastores efetivos vinculados
     // àquela igreja (campo "igreja" do pastor + designação "Pastor Efetivo").
-    function pastoresEfetivosDaIgreja(nomeIgreja){ return pastores().filter(p => p.igreja === nomeIgreja && (p.designacao || "Pastor Efetivo") === "Pastor Efetivo"); }
+    function pastoresEfetivosDaIgreja(nomeIgreja){ return pastoresAtivos().filter(p => p.igreja === nomeIgreja && (p.designacao || "Pastor Efetivo") === "Pastor Efetivo"); }
     function addIgreja(){ if(!formIgreja.nome.trim()) return; setSlice("igrejas", [...igrejas(), { id: uid(), representante: "", suplentes: [], ...formIgreja, cnpj: fmtCNPJ(formIgreja.cnpj) }]); formIgreja = { nome:"", cidade:"", cnpj:"" }; renderActiveTab(); }
     async function removeIgreja(id){ if(await confirmModal("Excluir esta igreja do cadastro?")) setSlice("igrejas", igrejas().filter(i => i.id !== id)); }
     function startEditIgreja(i){ editingIgrejaId = i.id; editDraftIgreja = { nome:i.nome, cidade:i.cidade, cnpj:i.cnpj||"" }; renderActiveTab(); }
@@ -3621,7 +3785,9 @@
     }
 
     function renderPastores(container){
-      const list = pastores(); const igr = igrejas();
+      const list = pastoresAtivos(); const igr = igrejas();
+      const transferidos = pastores().filter(p => p.status === "Transferido")
+        .sort((a, b) => ((b.transferencia && b.transferencia.data) || "").localeCompare((a.transferencia && a.transferencia.data) || ""));
       const orfaos = pastoresOrfaos();
       container.innerHTML = `
         ${orfaos.length ? `
@@ -3634,7 +3800,7 @@
             <input placeholder="Nome do pastor (ex.: Rev. Fulano de Tal)" id="p-nome" value="${esc(formPastor.nome)}">
             ${cpfInputHtml('id="p-cpf"', formPastor.cpf)}
             <select id="p-igreja"><option value="">Igreja em que atua</option>${igr.map(i => `<option value="${esc(i.nome)}" ${formPastor.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
-            <select id="p-status">${STATUS_PASTOR.map(s => `<option ${formPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
+            <select id="p-status">${STATUS_PASTOR.filter(s => s !== "Transferido").map(s => `<option ${formPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
             <select id="p-designacao">${DESIGNACOES.map(d => `<option ${formPastor.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
             <button class="btn btn-primary" id="p-add">${icon("plus", 14)} Cadastrar</button>
           </div>
@@ -3677,7 +3843,27 @@
             </div>
           `).join("")}
         </div>
+        ${transferidos.length ? `
+        <details style="margin-top:18px;" ${mostrarTransferidos ? "open" : ""} id="p-arquivo">
+          <summary style="cursor:pointer; font-size:12px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:var(--muted);">${icon("archive", 13)} Arquivo — pastores transferidos (${transferidos.length})</summary>
+          <div class="list-col" style="margin-top:8px;">
+            ${transferidos.map(p => { const t = p.transferencia || {}; return `
+              <div class="row-card" style="gap:10px;">
+                <span style="display:flex; flex-direction:column; gap:2px; min-width:0; font-size:13px;">
+                  <span><b>${esc(p.nome)}</b> <span style="color:var(--muted); font-size:12px;">→ ${esc(t.destino || "destino não informado")}</span></span>
+                  <span style="color:var(--muted); font-size:11.5px;">Transferido em ${t.data ? fmtDate(t.data) : "—"}${t.referencia ? ` · ${esc(t.referencia)}` : ""}${p.cpf ? ` · CPF ${esc(p.cpf)}` : ""}${p.igreja ? ` · atuava na ${esc(p.igreja)}` : ""}</span>
+                </span>
+                <span style="display:flex; gap:4px; flex-shrink:0;">
+                  <button class="btn btn-sm" data-reintegrar-pastor="${p.id}" title="Voltar para os pastores ativos">Reintegrar</button>
+                  <button class="btn-icon" data-remove-pastor="${p.id}" title="Excluir de vez">${icon("trash", 14)}</button>
+                </span>
+              </div>`; }).join("")}
+          </div>
+        </details>` : ""}
       `;
+      const arq = container.querySelector("#p-arquivo");
+      if (arq) arq.addEventListener("toggle", () => { mostrarTransferidos = arq.open; });
+      container.querySelectorAll("[data-reintegrar-pastor]").forEach(el => el.addEventListener("click", () => reintegrarPastor(el.getAttribute("data-reintegrar-pastor"))));
       container.querySelector("#p-nome").addEventListener("input", e => formPastor.nome = e.target.value);
       const btnOrfaos = container.querySelector("#p-limpar-orfaos");
       if (btnOrfaos) btnOrfaos.addEventListener("click", limparOrfaos);
@@ -3821,7 +4007,7 @@
 
     function renderCandidatos(container){
       const list = candidatos(); const igr = igrejas();
-      const pastoresNomes = pastores().map(p => p.nome);
+      const pastoresNomes = pastoresAtivos().map(p => p.nome);
       container.innerHTML = `
         <div style="display:grid; grid-template-columns:1.6fr 1.3fr 1.3fr 1fr auto; gap:8px; margin-bottom:14px;">
           <input placeholder="Nome do candidato" id="c-nome" value="${esc(formCandidato.nome)}">
@@ -3897,6 +4083,103 @@
       const { assinaturaImagemDataUrl, assinaturaTipo, ...resto } = c || {};
       return resto;
     }
+    /* Cruza a lista lida do .docx com o cadastro e grava depois da
+       confirmação. Regras: CPF/CNPJ preenchem campos vazios e corrigem
+       os diferentes (avisando); o presbítero da lista vira representante
+       se a igreja não tiver um, senão entra como suplente; quem não está
+       no cadastro só é cadastrado se você marcar a opção. */
+    async function importarListaDocx(file){
+      if (!file) return;
+      let lido;
+      try { lido = await lerListaPresencaDocx(file); }
+      catch (e){ await alertModal("Não consegui ler este arquivo: " + (e && e.message ? e.message : e)); return; }
+      if (!lido.pastores.length && !lido.igrejas.length){ await alertModal("Não encontrei as tabelas MEMBROS (PASTORES) / MEMBROS (IGREJAS) neste arquivo."); return; }
+
+      const pastores = (STATE.pastores || []).map(p => ({ ...p }));
+      const igrejas = (STATE.igrejas || []).map(i => ({ ...i, suplentes: [...(i.suplentes || [])], cpfs: { ...(i.cpfs || {}) } }));
+      const mud = [], novosP = [], novasI = [], avisos = [];
+
+      lido.pastores.forEach(x => {
+        const p = acharPorNome(x.nome, pastores.map(p => p.nome), chavePessoa);
+        const alvo = p && pastores.find(q => q.nome === p);
+        if (!alvo){ novosP.push(x); return; }
+        if (x.cpf && alvo.cpf !== x.cpf){ mud.push(`${alvo.nome}: CPF ${alvo.cpf ? `${alvo.cpf} → ` : ""}${x.cpf}`); alvo.cpf = x.cpf; }
+        if (!x.cpf) avisos.push(`${x.nome}: sem CPF na lista`);
+        else if (!cpfValido(x.cpf)) avisos.push(`${x.nome}: CPF ${x.cpf} não confere (dígitos verificadores)`);
+      });
+
+      const aplicarIgreja = (ig, x) => {
+        const cnpj = fmtCNPJ(x.cnpj);
+        if (cnpj && ig.cnpj !== cnpj){ mud.push(`${ig.nome}: CNPJ ${ig.cnpj ? `${ig.cnpj} → ` : ""}${cnpj}`); ig.cnpj = cnpj; }
+        if (x.cnpj && soDig(x.cnpj).length !== 14) avisos.push(`${ig.nome}: CNPJ "${x.cnpj}" está com número errado de dígitos na lista`);
+        if (!x.representante) return;
+        const nomes = [ig.representante, ...ig.suplentes].filter(Boolean);
+        let nome = acharPorNome(x.representante, nomes, chavePessoa);
+        if (!nome){
+          nome = x.representante;
+          if (!ig.representante){ ig.representante = nome; mud.push(`${ig.nome}: representante ${nome}`); }
+          else { ig.suplentes.push(nome); mud.push(`${ig.nome}: suplente ${nome} (o representante cadastrado é ${ig.representante})`); }
+        }
+        if (x.cpf && ig.cpfs[nome] !== x.cpf){ mud.push(`${nome} (${ig.nome}): CPF ${ig.cpfs[nome] ? `${ig.cpfs[nome]} → ` : ""}${x.cpf}`); ig.cpfs[nome] = x.cpf; }
+        if (!x.cpf) avisos.push(`${nome} (${ig.nome}): sem CPF na lista`);
+        else if (!cpfValido(x.cpf)) avisos.push(`${nome} (${ig.nome}): CPF ${x.cpf} não confere`);
+      };
+      lido.igrejas.forEach(x => {
+        const n = acharPorNome(x.nome, igrejas.map(i => i.nome), chaveIgreja);
+        const ig = n && igrejas.find(i => i.nome === n);
+        if (!ig){ novasI.push(x); return; }
+        aplicarIgreja(ig, x);
+      });
+
+      const c = cfg(), novaCfg = { ...c };
+      if (lido.endereco && !c.endereco){ novaCfg.endereco = lido.endereco; mud.push(`Presbitério: endereço ${lido.endereco}`); }
+      if (lido.sinodo && !c.nomeSinodo){ novaCfg.nomeSinodo = lido.sinodo; mud.push(`Presbitério: ${lido.sinodo}`); }
+      if (lido.cnpj && soDig(lido.cnpj).length === 14 && !c.cnpj){ novaCfg.cnpj = fmtCNPJ(lido.cnpj); mud.push(`Presbitério: CNPJ ${novaCfg.cnpj}`); }
+      if (!lido.cnpj) avisos.push("Presbitério: a lista não traz o CNPJ do presbitério — preencha à mão");
+
+      if (!mud.length && !novosP.length && !novasI.length){ await alertModal("O cadastro já está igual à lista. Nada para atualizar." + (avisos.length ? "\n\nAvisos:\n• " + avisos.join("\n• ") : "")); return; }
+      const escolha = await importacaoModal({ mud, novosP, novasI, avisos });
+      if (!escolha) return;
+      if (escolha.criar){
+        novosP.forEach(x => pastores.push({ id: uid(), nome: x.nome, cpf: x.cpf, igreja: "", status: "Ativo", designacao: "Pastor Efetivo", campoAtuacao: "", agenciaMissionaria: "", cedidoPara: "" }));
+        novasI.forEach(x => { const ig = { id: uid(), nome: x.nome, cidade: "", cnpj: "", representante: "", suplentes: [], cpfs: {} }; aplicarIgreja(ig, x); igrejas.push(ig); });
+      }
+      setSlice("pastores", pastores);
+      setSlice("igrejas", igrejas);
+      setSlice("config", novaCfg);
+      draft = null; // o formulário relê as configurações gravadas
+      renderActiveTab();
+    }
+    function importacaoModal({ mud, novosP, novasI, avisos }){
+      return new Promise(resolve => {
+        const root = document.getElementById("modal-root");
+        if (!root){ resolve(null); return; }
+        const lista = (titulo, itens) => itens.length ? `<p style="margin:10px 0 4px; font-weight:700;">${esc(titulo)} (${itens.length})</p><ul style="margin:0; padding-left:18px;">${itens.map(t => `<li>${esc(t)}</li>`).join("")}</ul>` : "";
+        const naoEncontrados = [...novosP.map(x => x.nome + (x.cpf ? ` — CPF ${x.cpf}` : "")), ...novasI.map(x => x.nome + (x.representante ? ` — representante ${x.representante}` : ""))];
+        root.innerHTML = `
+          <div class="modal-backdrop" id="modal-backdrop">
+            <div class="modal-box" id="modal-box" style="max-width:640px;">
+              <div style="font-size:13px; color:var(--ink); max-height:62vh; overflow:auto; line-height:1.45;">
+                <b style="font-size:14px;">Completar cadastro com a lista de presença</b>
+                ${lista("Vai atualizar", mud)}
+                ${lista("Não estão no cadastro", naoEncontrados)}
+                ${naoEncontrados.length ? `<label style="display:flex; gap:6px; align-items:center; margin-top:6px;"><input type="checkbox" id="imp-criar" style="width:auto; margin:0;"> Cadastrar estes também (deixe desmarcado se for alguém já transferido ou com o nome escrito diferente)</label>` : ""}
+                ${lista("Avisos (confira à mão)", avisos)}
+              </div>
+              <div class="modal-actions">
+                <button class="btn" id="modal-cancel">Cancelar</button>
+                <button class="btn btn-primary" id="modal-confirm">Gravar no cadastro</button>
+              </div>
+            </div>
+          </div>`;
+        const fim = v => { root.innerHTML = ""; resolve(v); };
+        document.getElementById("modal-backdrop").addEventListener("click", () => fim(null));
+        document.getElementById("modal-box").addEventListener("click", e => e.stopPropagation());
+        document.getElementById("modal-cancel").addEventListener("click", () => fim(null));
+        document.getElementById("modal-confirm").addEventListener("click", () => { const cb = document.getElementById("imp-criar"); fim({ criar: !!(cb && cb.checked) }); });
+      });
+    }
+
     function salvarConfig(){
       setSlice("config", { ...semAssinaturaAntiga(cfg()), ...draft });
     }
@@ -4010,6 +4293,12 @@
           </div>
         </div>
 
+        <div style="margin-top:14px;">
+          <label class="field-label">Completar cadastro a partir de uma lista de presença</label>
+          <p class="section-sub" style="margin:0 0 8px;">Envie a lista de presença em Word (.docx, no modelo do presbitério). O sistema lê CPF dos pastores, CNPJ das igrejas, presbíteros representantes com CPF, e endereço/sínodo do cabeçalho, e mostra o que vai mudar antes de gravar. O arquivo é lido só neste navegador.</p>
+          <label class="btn btn-sm" style="cursor:pointer;">${icon("upload", 13)} Enviar lista (.docx)<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" id="cfg-lista-docx" style="display:none;"></label>
+        </div>
+
         <div style="display:grid; grid-template-columns:1.6fr 120px; gap:12px; margin-top:14px;">
           <div>
             <label class="field-label">Nome do Sínodo ao qual este presbitério pertence</label>
@@ -4056,6 +4345,7 @@
       if (removeBtn) removeBtn.addEventListener("click", removerLogo);
       container.querySelector("#cfg-backup-exportar").addEventListener("click", exportarBackup);
       container.querySelector("#cfg-backup-importar").addEventListener("change", e => { importarBackup(e.target.files[0]); e.target.value = ""; });
+      container.querySelector("#cfg-lista-docx").addEventListener("change", e => { importarListaDocx(e.target.files[0]); e.target.value = ""; });
       container.querySelectorAll("[data-fonte-etiqueta]").forEach(el => el.addEventListener("change", e => onFonteEtiquetaFile(el.getAttribute("data-fonte-etiqueta"), e.target.files[0])));
       const fonteRemove = container.querySelector("#cfg-fonte-remove");
       if (fonteRemove) fonteRemove.addEventListener("click", removerFonteEtiqueta);
@@ -4220,7 +4510,7 @@
       const f = formDelegado[chave] || (formDelegado[chave] = { condicao: "titular", categoria: "pastor", nome: "", vago: false, ano: String(new Date().getFullYear()) });
       const lista = STATE[chave] || [];
       const sugestoes = f.categoria === "pastor"
-        ? (STATE.pastores || []).map(p => p.nome).filter(Boolean)
+        ? pastoresAtivos().map(p => p.nome).filter(Boolean)
         : membrosEfetivosGlobais().filter(nm => !(STATE.pastores || []).some(p => p.nome === nm));
       const blocoHtml = b => {
         const itens = lista.filter(d => noBloco(d, b));
@@ -4333,7 +4623,7 @@
     function setResponsavelSecretaria(id, responsavel){ setSlice("secretariasCausas", secList().map(s => s.id === id ? { ...s, responsavel } : s)); }
     function renderSecretarias(container){
       const list = secList();
-      const nomesDisponiveis = [...(STATE.pastores || []).map(p => p.nome), ...(STATE.igrejas || []).map(i => i.nome)];
+      const nomesDisponiveis = [...pastoresAtivos().map(p => p.nome), ...(STATE.igrejas || []).map(i => i.nome)];
       container.innerHTML = `
         <p class="section-sub" style="margin:-4px 0 14px;">Secretarias que cuidam de causas específicas do presbitério (ex.: Educação Cristã, Missões, Ação Social). Cada secretaria tem apenas um secretário responsável.</p>
         <div style="display:grid; grid-template-columns:1.4fr 1.2fr auto; gap:8px; margin-bottom:14px;">
