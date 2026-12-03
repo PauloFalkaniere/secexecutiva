@@ -1318,8 +1318,38 @@
     }
     return out;
   }
+  /* Vagas abertas pela saída (transferência) de alguém: uma tarefa por
+     cargo/comissão que ele ocupava, para o presbitério recompor. */
+  function vagasDoNome(nome){
+    const ainda = membrosEfetivosGlobais().includes(nome);
+    const v = [];
+    const papel = c => c.relator === nome ? " (era relator)" : c.subrelator === nome ? " (era sub-relator)" : "";
+    (STATE.reunioes || []).forEach(r => {
+      if (reuniaoGuardaHistorico(r, nome)) return;
+      (r.comissoes || []).filter(c => c.membros.includes(nome) || c.relator === nome || c.subrelator === nome)
+        .forEach(c => v.push(`Recompor ${c.nome} da reunião de ${fmtPeriodoCurto(r)}: substituir ${nome}${papel(c)}`));
+    });
+    if (ainda) return v;
+    (STATE.comissaoExecutiva || []).filter(m => m.nome === nome).forEach(m => v.push(`Recompor a Comissão Executiva: cargo de ${m.cargo} ficou vago (${nome})`));
+    (STATE.conselhoFiscal || []).filter(m => m.nome === nome).forEach(m => v.push(`Recompor o Conselho Fiscal: vaga de ${m.condicao || "membro"} ficou aberta (${nome})`));
+    const cg = STATE.comiteGestor || {};
+    if (cg.membro1 === nome || cg.membro2 === nome) v.push(`Recompor o Comitê Gestor: vaga de ${nome} ficou aberta`);
+    (STATE.delegadosSinodo || []).filter(m => m.nome === nome).forEach(m => v.push(`Recompor os delegados ao Sínodo: vaga de ${m.condicao || "delegado"} ficou aberta (${nome})`));
+    (STATE.delegadosSupremo || []).filter(m => m.nome === nome).forEach(m => v.push(`Recompor os delegados ao Supremo Concílio: vaga de ${m.condicao || "delegado"} ficou aberta (${nome})`));
+    (STATE.secretariasCausas || []).filter(x => x.responsavel === nome).forEach(x => v.push(`Nomear novo responsável pela ${x.nome} (era ${nome})`));
+    [...(STATE.comissoesPermanentes || []), ...(STATE.comissoesEspeciais || [])]
+      .filter(c => (c.membros || []).includes(nome) || c.relator === nome || c.subrelator === nome)
+      .forEach(c => v.push(`Recompor ${c.nome}: substituir ${nome}${papel(c)}`));
+    return v;
+  }
   function limparNome(nome){
     const ainda = membrosEfetivosGlobais().includes(nome);
+    const vagas = vagasDoNome(nome);
+    if (vagas.length){
+      const existentes = new Set((STATE.tarefas || []).filter(t => t.status !== "Concluído").map(t => t.titulo));
+      const novas = vagas.filter(t => !existentes.has(t)).map(titulo => ({ id: uid(), status: "Pendente", titulo, responsavel: "", prazo: "" }));
+      if (novas.length) setSlice("tarefas", [...novas, ...(STATE.tarefas || [])]);
+    }
     const semNome = c => ({ ...c, membros: (c.membros || []).filter(x => x !== nome), relator: c.relator === nome ? "" : c.relator, subrelator: c.subrelator === nome ? "" : c.subrelator });
     setSlice("reunioes", (STATE.reunioes || []).map(r => reuniaoGuardaHistorico(r, nome) ? r : {
       ...r,
@@ -3455,8 +3485,8 @@
       const antes = STATE.pastores; STATE.pastores = resto;
       const onde = ocorrenciasDoNome(p.nome);
       STATE.pastores = antes;
-      const msg = `Excluir ${p.nome} do cadastro?` + (onde.length
-        ? `\n\nEle também será retirado de:\n• ${onde.join("\n• ")}\n\nReuniões em que esteve presente continuam como estão (histórico).`
+      const msg = `Excluir ${p.nome} do cadastro (transferência)?` + (onde.length
+        ? `\n\nEle também será retirado de:\n• ${onde.join("\n• ")}\n\nPara cada cargo ou comissão que ficar vago será criada uma tarefa de recomposição. Reuniões em que esteve presente continuam como estão (histórico).`
         : "");
       if (!(await confirmModal(msg))) return;
       setSlice("pastores", resto);
@@ -3466,7 +3496,7 @@
       const nomes = pastoresOrfaos();
       if (!nomes.length) return;
       const linhas = nomes.map(n => `${n}: ${ocorrenciasDoNome(n).join("; ")}`);
-      if (!(await confirmModal(`Retirar estes pastores excluídos dos lugares onde ainda aparecem?\n\n• ${linhas.join("\n• ")}\n\nReuniões em que estiveram presentes continuam como estão (histórico).`))) return;
+      if (!(await confirmModal(`Retirar estes pastores excluídos dos lugares onde ainda aparecem?\n\n• ${linhas.join("\n• ")}\n\nPara cada cargo ou comissão que ficar vago será criada uma tarefa de recomposição. Reuniões em que estiveram presentes continuam como estão (histórico).`))) return;
       nomes.forEach(limparNome);
       renderActiveTab();
     }
