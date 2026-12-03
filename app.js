@@ -1207,6 +1207,21 @@
       : `<div class="ph-logo-fallback">${esc(cfg.sigla || "SE")}</div>`;
     return `<div class="print-letterhead">${logo}<div><div class="ph-name">${esc(cfg.nomePresbiterio || "Secretaria executiva")}</div><div class="ph-sub">Documento gerado em ${fmtDate(todayISO())}</div></div></div>`;
   }
+  /* Só abre a impressão depois que as imagens da folha (logos)
+     carregaram — senão, na primeira impressão, o navegador imprime antes
+     de o logo da IPB chegar e ele sai em branco. Espera no máximo 4 s. */
+  function imprimirAposImagens(area){
+    const imgs = Array.from(area.querySelectorAll("img"));
+    const prontas = imgs.map(img => (img.complete && img.naturalWidth) ? Promise.resolve() : new Promise(res => {
+      img.addEventListener("load", res, { once: true });
+      img.addEventListener("error", res, { once: true });
+    }));
+    Promise.race([Promise.all(prontas), new Promise(res => setTimeout(res, 4000))])
+      .then(() => requestAnimationFrame(() => window.print()));
+  }
+  // já deixa o logo da IPB em cache para a primeira impressão sair rápida
+  try { const pre = new Image(); pre.src = "img/logo-ipb.png"; } catch (e) {}
+
   function printDoc(titulo, innerHtml, opts){
     opts = opts || {};
     const area = document.getElementById("print-area");
@@ -2927,7 +2942,7 @@
         <div class="lp-quebra"></div>
         ${tabela(outros.some(x => !/Visitante/.test(x)) && r.membros.some(m => m.grupo === "ExOfficio" || m.grupo === "Correspondentes") ? "VISITANTES E DEMAIS MEMBROS" : "VISITANTES", visitantes, 0, outros.length)}
       </div>`;
-      window.print();
+      imprimirAposImagens(area);
     }
 
     function membrosEfetivosPresentes(r){
