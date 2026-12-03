@@ -1859,12 +1859,13 @@
       const atrasadas = pendentes.filter(t => t.prazo && t.prazo < hoje);
 
       /* Ministros do presbitério (sem transferidos), contados por status.
-         Só "Ativo" conta como ativo; Jubilado, Em licença e Em disciplina
-         têm quadro próprio; Sem campo e Cedido aparecem no subtexto. */
+         Ativo e Cedido contam como ativos; Jubilado, Em licença e Em
+         disciplina têm quadro próprio; Sem campo aparece no subtexto. */
       const ministros = pastoresAtivos();
       const doStatus = st => ministros.filter(p => (p.status || "Ativo") === st).sort((a, b) => chavePessoa(a.nome || "").localeCompare(chavePessoa(b.nome || ""), "pt-BR"));
-      const ativos = doStatus("Ativo").length;
-      const semCampo = doStatus("Sem campo").length, cedidos = doStatus("Cedido").length;
+      const cedidos = doStatus("Cedido").length;
+      const ativos = doStatus("Ativo").length + cedidos;
+      const semCampo = doStatus("Sem campo").length;
       const nomesResumo = l => l.length ? esc(l.slice(0, 3).map(p => p.nome).join(", ")) + (l.length > 3 ? ` +${l.length - 3}` : "") : "nenhum";
       const quadroStatus = (st, rotulo, tone) => { const l = doStatus(st); return `
             <div class="stat-tile ${l.length ? tone : ""}">
@@ -1903,7 +1904,7 @@
             <div class="stat-tile tone-green">
               <div class="stat-num">${ativos}<span style="font-size:14px;color:var(--muted);">/${ministros.length}</span></div>
               <div class="stat-label">Ministros ativos</div>
-              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)${semCampo || cedidos ? `<br>+ ${[semCampo ? semCampo + " sem campo" : "", cedidos ? cedidos + " cedido(s)" : ""].filter(Boolean).join(" · ")}` : ""}</div>
+              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)${cedidos ? `<br>inclui ${cedidos} cedido(s)` : ""}${semCampo ? `<br>+ ${semCampo} sem campo` : ""}</div>
             </div>
             ${quadroStatus("Jubilado", "Jubilados", "")}
             ${quadroStatus("Em licença", "Em licença", "tone-gold")}
