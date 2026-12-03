@@ -900,6 +900,7 @@
       }
     }
     migrarReunioesParaDias(); // só em memória; é gravado na próxima alteração
+    migrarStatusPastores();
     STORE_READY = true;
   }
 
@@ -1045,6 +1046,7 @@
       ok = (await gravarFatia(key, STATE[key])) && ok;
     }
     migrarReunioesParaDias();
+    migrarStatusPastores();
     if (ok) apagarArquivosAnexos(anteriores); // arquivos dos dados substituídos
     renderShell();
     await alertModal(ok
@@ -1247,8 +1249,39 @@
   function etapasPorTipo(tipo){ return tipo === "Saída" ? ETAPAS_SAIDA : ETAPAS; }
   const FASES = ["Candidato", "Licenciado", "Ordenado"];
   const FASE_TONE = { "Candidato": "muted", "Licenciado": "gold", "Ordenado": "green" };
-  const STATUS_PASTOR = ["Ativo", "Licenciado", "Emérito", "Transferido"];
-  const STATUS_TONE = { "Ativo": "green", "Licenciado": "gold", "Emérito": "muted", "Transferido": "seal" };
+  /* O status do pastor decide o resto do cadastro: só "Ativo" tem igreja
+     e designação (Art. 33/34); "Cedido" tem só a instituição (Art. 37);
+     Em licença, Jubilado e Em disciplina não têm igreja nem designação.
+     "Transferido" é o arquivo (sai pelo modal de transferência). */
+  const STATUS_PASTOR = ["Ativo", "Cedido", "Em licença", "Jubilado", "Em disciplina", "Transferido"];
+  const STATUS_TONE = { "Ativo": "green", "Cedido": "gold", "Em licença": "gold", "Jubilado": "muted", "Em disciplina": "seal", "Transferido": "seal" };
+  const STATUS_INFO = {
+    "Ativo": { igreja: true, designacao: true },
+    "Cedido": { extraField: "cedidoPara", extraLabel: "Instituição para a qual foi cedido (Art. 37)" },
+  };
+  /* Ajusta um pastor ao status: zera os campos que o status fecha. */
+  function camposDoStatus(p){
+    const info = STATUS_INFO[p.status] || {};
+    const out = { ...p };
+    if (!info.igreja) out.igreja = "";
+    if (!info.designacao){ out.designacao = ""; out.campoAtuacao = ""; out.agenciaMissionaria = ""; }
+    else if (!DESIGNACOES_PASTOR.includes(out.designacao)) out.designacao = "Pastor Efetivo";
+    if (info.extraField !== "cedidoPara") out.cedidoPara = "";
+    return out;
+  }
+  /* Registros antigos: "Licenciado" virou "Em licença", "Emérito" virou
+     "Jubilado" e a designação "Cedido" virou status. Só em memória; é
+     gravado na próxima alteração. */
+  function migrarStatusPastores(){
+    if (!Array.isArray(STATE.pastores)) return;
+    STATE.pastores = STATE.pastores.map(p => {
+      let status = p.status || "Ativo";
+      if (status === "Licenciado") status = "Em licença";
+      else if (status === "Emérito") status = "Jubilado";
+      if (status === "Ativo" && p.designacao === "Cedido") status = "Cedido";
+      return status === p.status && p.designacao !== "Cedido" ? p : { ...p, status, designacao: p.designacao === "Cedido" ? "" : p.designacao };
+    });
+  }
   /* A chamada é feita no ato: só Presente/Ausente. A justificativa da
      ausência chega na reunião seguinte e é deliberada pelo plenário na
      aba "Justificativas" daquela reunião (fica gravada em
@@ -1270,6 +1303,10 @@
     "Missionário": { artigo: 'Art. 33, § 4º e Art. 34, "e"', extraField: "agenciaMissionaria", extraLabel: "Agência missionária" },
     "Cedido": { artigo: "Art. 37", extraField: "cedidoPara", extraLabel: "Instituição para a qual foi cedido" },
   };
+  /* Designações do cadastro de pastor (status Ativo). "Cedido" fica fora:
+     no cadastro é status; só nas designações da reunião continua sendo
+     uma opção de DESIGNACOES. */
+  const DESIGNACOES_PASTOR = DESIGNACOES.filter(d => d !== "Cedido");
 
   const GRUPO_EFETIVOS = ["Ministros", "Igrejas"];
   const GRUPOS_REUNIAO = [
@@ -3676,7 +3713,7 @@
     const candidatos = () => STATE.candidatos || [];
 
     /* -- pastores -- */
-    function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), { id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) }]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
+    function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), camposDoStatus({ id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) })]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
     /* Excluir é só para cadastro feito por engano. Saída do pastor do
        presbitério é pelo status "Transferido" (vai para o arquivo). */
     async function removePastor(id){
@@ -3756,17 +3793,17 @@
     }
     function setStatusPastor(id, status){
       if (status === "Transferido"){ transferirPastor(id); return; }
-      setSlice("pastores", pastores().map(p => p.id === id ? { ...p, status } : p));
+      setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, status }) : p));
     }
-    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", igreja:p.igreja, designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
-    function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? { ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) } : p)); }
+    function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", status:p.status||"Ativo", igreja:p.igreja||"", designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
+    function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) }) : p)); }
     function cancelEditPastor(){ editingPastorId = null; renderActiveTab(); }
 
     /* -- igrejas -- */
     // O pastor responsável de uma igreja não é mais um campo próprio dela:
     // é derivado do cadastro de ministros — os pastores efetivos vinculados
     // àquela igreja (campo "igreja" do pastor + designação "Pastor Efetivo").
-    function pastoresEfetivosDaIgreja(nomeIgreja){ return pastoresAtivos().filter(p => p.igreja === nomeIgreja && (p.designacao || "Pastor Efetivo") === "Pastor Efetivo"); }
+    function pastoresEfetivosDaIgreja(nomeIgreja){ return pastoresAtivos().filter(p => (p.status || "Ativo") === "Ativo" && p.igreja === nomeIgreja && (p.designacao || "Pastor Efetivo") === "Pastor Efetivo"); }
     function addIgreja(){ if(!formIgreja.nome.trim()) return; setSlice("igrejas", [...igrejas(), { id: uid(), representante: "", suplentes: [], ...formIgreja, cnpj: fmtCNPJ(formIgreja.cnpj) }]); formIgreja = { nome:"", cidade:"", cnpj:"" }; renderActiveTab(); }
     async function removeIgreja(id){ if(await confirmModal("Excluir esta igreja do cadastro?")) setSlice("igrejas", igrejas().filter(i => i.id !== id)); }
     function startEditIgreja(i){ editingIgrejaId = i.id; editDraftIgreja = { nome:i.nome, cidade:i.cidade, cnpj:i.cnpj||"" }; renderActiveTab(); }
@@ -3804,10 +3841,19 @@
     function saveEditCandidato(){ const id = editingCandidatoId; editingCandidatoId = null; setSlice("candidatos", candidatos().map(c => c.id === id ? { ...c, ...editDraftCandidato } : c)); }
     function cancelEditCandidato(){ editingCandidatoId = null; renderActiveTab(); }
 
-    function designacaoExtraFieldHtml(designacao, values, prefix){
-      const info = DESIGNACAO_INFO[designacao];
+    /* Campo extra conforme o status: Cedido → instituição; Ativo → o da
+       designação (campo de atuação / agência missionária). */
+    function extraFieldHtml(values, prefix){
+      const st = STATUS_INFO[values.status || "Ativo"] || {};
+      const info = st.extraField ? st : (st.designacao ? DESIGNACAO_INFO[values.designacao] : null);
       if (!info || !info.extraField) return "";
       return `<input style="margin-top:8px;" placeholder="${esc(info.extraLabel)}" data-${prefix}-extra="${info.extraField}" value="${esc(values[info.extraField] || "")}">`;
+    }
+    function camposStatusHtml(values, attrIgreja, attrDesig, igr){
+      const st = STATUS_INFO[values.status || "Ativo"] || {};
+      if (!st.designacao) return "";
+      return `<select ${attrIgreja}><option value="">Igreja em que atua</option>${igr.map(i => `<option value="${esc(i.nome)}" ${values.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
+            <select ${attrDesig}>${DESIGNACOES_PASTOR.map(d => `<option ${values.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>`;
     }
 
     function renderPastores(container){
@@ -3822,32 +3868,31 @@
           <button class="btn btn-sm" id="p-limpar-orfaos" style="flex-shrink:0;">Retirar</button>
         </div>` : ""}
         <div style="margin-bottom:14px;">
-          <div style="display:grid; grid-template-columns:2.4fr 130px 1.2fr 0.9fr 1.2fr auto; gap:8px;">
+          <div style="display:grid; grid-template-columns:${STATUS_INFO[formPastor.status] && STATUS_INFO[formPastor.status].designacao ? "2.4fr 130px 0.9fr 1.2fr 1.2fr auto" : "2.4fr 130px 0.9fr auto"}; gap:8px;">
             <input placeholder="Nome do pastor (ex.: Rev. Fulano de Tal)" id="p-nome" value="${esc(formPastor.nome)}">
             ${cpfInputHtml('id="p-cpf"', formPastor.cpf)}
-            <select id="p-igreja"><option value="">Igreja em que atua</option>${igr.map(i => `<option value="${esc(i.nome)}" ${formPastor.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
-            <select id="p-status">${STATUS_PASTOR.filter(s => s !== "Transferido").map(s => `<option ${formPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
-            <select id="p-designacao">${DESIGNACOES.map(d => `<option ${formPastor.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
+            <select id="p-status" title="Status do pastor">${STATUS_PASTOR.filter(s => s !== "Transferido").map(s => `<option ${formPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
+            ${camposStatusHtml(formPastor, 'id="p-igreja"', 'id="p-designacao"', igr)}
             <button class="btn btn-primary" id="p-add">${icon("plus", 14)} Cadastrar</button>
           </div>
-          <div id="p-extra-slot">${designacaoExtraFieldHtml(formPastor.designacao, formPastor, "form")}</div>
+          <div id="p-extra-slot">${extraFieldHtml(formPastor, "form")}</div>
         </div>
         ${list.length === 0 ? '<p class="empty-note">Nenhum pastor cadastrado ainda.</p>' : ""}
         <div class="list-col">
           ${list.map((p, idx) => editingPastorId === p.id ? `
             <div class="row-card" style="display:block;">
-              <div style="display:grid; grid-template-columns:26px 1.4fr 140px 1fr 1.2fr auto; align-items:center; gap:8px;">
+              <div style="display:grid; grid-template-columns:${STATUS_INFO[editDraftPastor.status] && STATUS_INFO[editDraftPastor.status].designacao ? "26px 1.4fr 140px 0.9fr 1fr 1.2fr auto" : "26px 1.4fr 140px 0.9fr auto"}; align-items:center; gap:8px;">
                 <span style="color:var(--muted); font-size:12px;">${String(idx+1).padStart(2,"0")}</span>
                 <input data-edit-field="nome" value="${esc(editDraftPastor.nome)}">
                 ${cpfInputHtml('data-edit-field="cpf"', editDraftPastor.cpf)}
-                <select data-edit-field="igreja"><option value="">—</option>${igr.map(i => `<option value="${esc(i.nome)}" ${editDraftPastor.igreja===i.nome?"selected":""}>${esc(i.nome)}</option>`).join("")}</select>
-                <select data-edit-field="designacao">${DESIGNACOES.map(d => `<option ${editDraftPastor.designacao===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
+                <select data-edit-field="status">${STATUS_PASTOR.filter(s => s !== "Transferido").map(s => `<option ${editDraftPastor.status===s?"selected":""}>${s}</option>`).join("")}</select>
+                ${camposStatusHtml(editDraftPastor, 'data-edit-field="igreja"', 'data-edit-field="designacao"', igr)}
                 <span style="display:flex; gap:4px;">
                   <button class="btn-icon" id="p-save-${p.id}" title="Salvar">${icon("check", 15)}</button>
                   <button class="btn-icon" id="p-cancel-${p.id}" title="Cancelar">${icon("x", 15)}</button>
                 </span>
               </div>
-              <div data-edit-extra-slot="${p.id}" style="margin-top:8px;">${designacaoExtraFieldHtml(editDraftPastor.designacao, editDraftPastor, "edit")}</div>
+              <div data-edit-extra-slot="${p.id}" style="margin-top:8px;">${extraFieldHtml(editDraftPastor, "edit")}</div>
             </div>
           ` : `
             <div class="row-card" style="display:block;">
@@ -3862,9 +3907,9 @@
                 </span>
               </div>
               <div style="padding-left:34px; margin-top:5px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                ${pillHtml(p.designacao || "Pastor Efetivo", "muted")}
+                ${(p.status || "Ativo") === "Ativo" ? pillHtml(p.designacao || "Pastor Efetivo", "muted") : pillHtml(p.status, STATUS_TONE[p.status] || "muted")}
                 <span style="font-size:11.5px; color:${p.cpf && !cpfValido(p.cpf) ? "var(--seal)" : "var(--muted)"};">${p.cpf ? `CPF: <b style="color:inherit;">${esc(p.cpf)}</b>${cpfValido(p.cpf) ? "" : " (inválido)"}` : "sem CPF"}</span>
-                ${(DESIGNACAO_INFO[p.designacao] && DESIGNACAO_INFO[p.designacao].extraField && p[DESIGNACAO_INFO[p.designacao].extraField]) ? `<span style="font-size:11.5px; color:var(--muted);">${esc(DESIGNACAO_INFO[p.designacao].extraLabel)}: <b style="color:var(--ink-soft);">${esc(p[DESIGNACAO_INFO[p.designacao].extraField])}</b></span>` : ""}
+                ${(() => { const st = STATUS_INFO[p.status || "Ativo"] || {}; const info = st.extraField ? st : (st.designacao ? DESIGNACAO_INFO[p.designacao] : null); return (info && info.extraField && p[info.extraField]) ? `<span style="font-size:11.5px; color:var(--muted);">${esc(info.extraLabel)}: <b style="color:var(--ink-soft);">${esc(p[info.extraField])}</b></span>` : ""; })()}
               </div>
             </div>
           `).join("")}
@@ -3894,9 +3939,11 @@
       const btnOrfaos = container.querySelector("#p-limpar-orfaos");
       if (btnOrfaos) btnOrfaos.addEventListener("click", limparOrfaos);
       container.querySelector("#p-cpf").addEventListener("input", e => formPastor.cpf = e.target.value);
-      container.querySelector("#p-igreja").addEventListener("change", e => formPastor.igreja = e.target.value);
-      container.querySelector("#p-status").addEventListener("change", e => formPastor.status = e.target.value);
-      container.querySelector("#p-designacao").addEventListener("change", e => { formPastor.designacao = e.target.value; renderActiveTab(); });
+      const pIgreja = container.querySelector("#p-igreja");
+      if (pIgreja) pIgreja.addEventListener("change", e => formPastor.igreja = e.target.value);
+      container.querySelector("#p-status").addEventListener("change", e => { formPastor.status = e.target.value; renderActiveTab(); });
+      const pDesig = container.querySelector("#p-designacao");
+      if (pDesig) pDesig.addEventListener("change", e => { formPastor.designacao = e.target.value; renderActiveTab(); });
       const formExtra = container.querySelector('[data-form-extra]');
       if (formExtra) formExtra.addEventListener("input", e => formPastor[e.target.getAttribute("data-form-extra")] = e.target.value);
       container.querySelector("#p-add").addEventListener("click", addPastor);
@@ -3908,8 +3955,11 @@
         const row = container.querySelector(`#p-save-${p.id}`).closest(".row-card");
         row.querySelector('[data-edit-field="nome"]').addEventListener("input", e => editDraftPastor.nome = e.target.value);
         row.querySelector('[data-edit-field="cpf"]').addEventListener("input", e => editDraftPastor.cpf = e.target.value);
-        row.querySelector('[data-edit-field="igreja"]').addEventListener("change", e => editDraftPastor.igreja = e.target.value);
-        row.querySelector('[data-edit-field="designacao"]').addEventListener("change", e => { editDraftPastor.designacao = e.target.value; renderActiveTab(); });
+        row.querySelector('[data-edit-field="status"]').addEventListener("change", e => { editDraftPastor.status = e.target.value; renderActiveTab(); });
+        const eIgreja = row.querySelector('[data-edit-field="igreja"]');
+        if (eIgreja) eIgreja.addEventListener("change", e => editDraftPastor.igreja = e.target.value);
+        const eDesig = row.querySelector('[data-edit-field="designacao"]');
+        if (eDesig) eDesig.addEventListener("change", e => { editDraftPastor.designacao = e.target.value; renderActiveTab(); });
         const editExtra = row.querySelector('[data-edit-extra]');
         if (editExtra) editExtra.addEventListener("input", e => editDraftPastor[e.target.getAttribute("data-edit-extra")] = e.target.value);
         container.querySelector(`#p-save-${p.id}`).addEventListener("click", saveEditPastor);
@@ -3931,7 +3981,7 @@
         <div class="list-col">
           ${list.map((i, idx) => {
             const efetivos = pastoresEfetivosDaIgreja(i.nome).map(p => p.nome);
-            const auxiliares = past.filter(p => p.igreja === i.nome && p.designacao === "Pastor Auxiliar").map(p => p.nome);
+            const auxiliares = past.filter(p => (p.status || "Ativo") === "Ativo" && p.igreja === i.nome && p.designacao === "Pastor Auxiliar").map(p => p.nome);
             if (editingIgrejaId === i.id) return `
             <div class="row-card" style="display:grid; grid-template-columns:26px 1.6fr 1fr 170px auto; align-items:center; gap:8px;">
               <span style="color:var(--muted); font-size:12px;">${String(idx+1).padStart(2,"0")}</span>
