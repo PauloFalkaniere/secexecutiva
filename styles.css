@@ -177,7 +177,7 @@ table.plain-table td{ padding:8px; border-bottom:1px solid var(--line); }
 .modal-pdf-frame{ flex:1; width:100%; border:none; border-radius:0 0 8px 8px; background:#fff; }
 .modal-fallback{ flex:1; display:flex; align-items:center; justify-content:center; padding:30px; text-align:center; color:var(--muted); font-size:13.5px; }
 .modal-box-sm{ max-width:380px; height:auto; padding:20px; gap:16px; }
-.modal-msg{ font-size:13.5px; color:var(--ink); line-height:1.5; }
+.modal-msg{ font-size:13.5px; color:var(--ink); line-height:1.5; white-space:pre-line; max-height:60vh; overflow:auto; }
 .modal-actions{ display:flex; justify-content:flex-end; gap:8px; }
 
 /* ---------- toast (status de salvamento) ---------- */

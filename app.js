@@ -1280,6 +1280,72 @@
     return [...new Set([...pastoresNomes, ...presbiterosNomes])];
   }
 
+  /* -- Limpeza de pessoa excluída do cadastro. Reuniões, comissões e
+     órgãos guardam o NOME (não o id) de quem participa, então excluir o
+     pastor não apagava o nome desses lugares. Regra:
+     - reuniões em que ele esteve presente (em algum dia) ou teve
+       justificativa deliberada ficam intactas — é histórico/ata;
+     - nas demais, sai da chamada e das comissões da reunião;
+     - sai também dos órgãos atuais (Executiva, Conselho Fiscal, Comitê
+       Gestor, delegados, secretarias, comissões permanentes/especiais),
+       a menos que o mesmo nome ainda seja um membro efetivo cadastrado;
+     - eleições e nomeações registradas nas reuniões não mudam (ata). -- */
+  function reuniaoGuardaHistorico(r, nome){
+    return r.membros.some(m => m.grupo === "Ministros" && m.nome === nome &&
+      (diasDaReuniao(r).some(d => presencaNoDia(m, d) === "Presente") || m.justificativa));
+  }
+  function ocorrenciasDoNome(nome){
+    const out = [];
+    const ainda = membrosEfetivosGlobais().includes(nome);
+    (STATE.reunioes || []).forEach(r => {
+      if (reuniaoGuardaHistorico(r, nome)) return;
+      const naChamada = r.membros.some(m => m.grupo === "Ministros" && m.nome === nome);
+      const nasComissoes = (r.comissoes || []).filter(c => c.membros.includes(nome) || c.relator === nome || c.subrelator === nome);
+      if (naChamada) out.push(`chamada da reunião de ${fmtPeriodoCurto(r)}`);
+      nasComissoes.forEach(c => out.push(`${c.nome} (reunião de ${fmtPeriodoCurto(r)})`));
+    });
+    if (!ainda){
+      if ((STATE.comissaoExecutiva || []).some(m => m.nome === nome)) out.push("Comissão Executiva");
+      if ((STATE.conselhoFiscal || []).some(m => m.nome === nome)) out.push("Conselho Fiscal");
+      const cg = STATE.comiteGestor || {};
+      if (cg.membro1 === nome || cg.membro2 === nome) out.push("Comitê Gestor");
+      if ((STATE.delegadosSinodo || []).some(m => m.nome === nome)) out.push("Delegados ao Sínodo");
+      if ((STATE.delegadosSupremo || []).some(m => m.nome === nome)) out.push("Delegados ao Supremo Concílio");
+      (STATE.secretariasCausas || []).filter(x => x.responsavel === nome).forEach(x => out.push(`Secretaria: ${x.nome}`));
+      [...(STATE.comissoesPermanentes || []), ...(STATE.comissoesEspeciais || [])]
+        .filter(c => (c.membros || []).includes(nome) || c.relator === nome || c.subrelator === nome)
+        .forEach(c => out.push(c.nome));
+    }
+    return out;
+  }
+  function limparNome(nome){
+    const ainda = membrosEfetivosGlobais().includes(nome);
+    const semNome = c => ({ ...c, membros: (c.membros || []).filter(x => x !== nome), relator: c.relator === nome ? "" : c.relator, subrelator: c.subrelator === nome ? "" : c.subrelator });
+    setSlice("reunioes", (STATE.reunioes || []).map(r => reuniaoGuardaHistorico(r, nome) ? r : {
+      ...r,
+      membros: r.membros.filter(m => !(m.grupo === "Ministros" && m.nome === nome)),
+      comissoes: (r.comissoes || []).map(semNome),
+    }));
+    if (ainda) return;
+    setSlice("comissaoExecutiva", (STATE.comissaoExecutiva || []).filter(m => m.nome !== nome));
+    setSlice("conselhoFiscal", (STATE.conselhoFiscal || []).filter(m => m.nome !== nome));
+    const cg = STATE.comiteGestor || { membro1: "", membro2: "" };
+    if (cg.membro1 === nome || cg.membro2 === nome) setSlice("comiteGestor", { ...cg, membro1: cg.membro1 === nome ? "" : cg.membro1, membro2: cg.membro2 === nome ? "" : cg.membro2 });
+    setSlice("delegadosSinodo", (STATE.delegadosSinodo || []).filter(m => m.nome !== nome));
+    setSlice("delegadosSupremo", (STATE.delegadosSupremo || []).filter(m => m.nome !== nome));
+    setSlice("secretariasCausas", (STATE.secretariasCausas || []).map(x => x.responsavel === nome ? { ...x, responsavel: "" } : x));
+    setSlice("comissoesPermanentes", (STATE.comissoesPermanentes || []).map(semNome));
+    setSlice("comissoesEspeciais", (STATE.comissoesEspeciais || []).map(semNome));
+  }
+  /* Pastores já excluídos (antes desta limpeza existir) que ficaram
+     pendurados na chamada de alguma reunião. */
+  function pastoresOrfaos(){
+    const atuais = new Set((STATE.pastores || []).map(p => p.nome));
+    const nomes = new Set();
+    (STATE.reunioes || []).forEach(r => r.membros.forEach(m => { if (m.grupo === "Ministros" && m.nome && !atuais.has(m.nome)) nomes.add(m.nome); }));
+    return [...nomes].filter(n => ocorrenciasDoNome(n).length);
+  }
+
   /* -- CPF: guardado formatado (000.000.000-00). Pastores têm o campo
      p.cpf; presbíteros (representante e suplentes, que são só nomes no
      cadastro da igreja) ficam em i.cpfs = { nome: cpf }. -- */
@@ -2620,18 +2686,21 @@
       }).map(m => m.nome);
     }
 
-    /* Quem pode compor comissão: todos os membros efetivos do
-       presbitério (os da chamada desta reunião + os cadastrados em
-       pastores/igrejas), presentes ou não — dá pra montar a comissão
-       antes de fazer a chamada. A presença só serve para colorir:
+    /* Quem pode compor comissão: os membros efetivos da chamada desta
+       reunião — ministros e o presbítero escolhido como representante de
+       cada igreja na aba Presença —, presentes ou não (dá pra montar a
+       comissão antes de fazer a chamada). A presença só serve para colorir:
        verde = presente, vermelho = ausente/justificado/sem chamada. */
     function membrosParaComissao(r){
       const presentes = new Set(membrosEfetivosPresentes(r));
       const daReuniao = r.membros.filter(m => {
         const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo);
-        return g && g.categoria;
+        if (!g || !g.categoria) return false;
+        // igreja sem presbítero escolhido: o "nome" é o da própria igreja
+        const ig = m.igrejaId ? (STATE.igrejas || []).find(i => i.id === m.igrejaId) : null;
+        return !(ig && m.nome === ig.nome);
       }).map(m => m.nome);
-      const nomes = [...new Set([...daReuniao, ...membrosEfetivosGlobais()])].filter(Boolean)
+      const nomes = [...new Set(daReuniao)].filter(Boolean)
         .sort((a, b) => a.localeCompare(b, "pt-BR"));
       return nomes.map(nome => ({ nome, presente: presentes.has(nome) }))
         .sort((a, b) => (b.presente - a.presente));
@@ -2643,7 +2712,7 @@
       const presentes = new Set(elegiveis.filter(e => e.presente).map(e => e.nome));
       return `
         <div>
-          <p class="empty-note" style="margin:0 0 10px;">Todos os membros efetivos do presbitério (ministros e presbíteros) podem compor uma comissão, mesmo antes da chamada. <span style="color:var(--green); font-weight:600;">● Verde</span> = presente; <span style="color:var(--seal); font-weight:600;">● vermelho</span> = ausente ou ainda sem presença registrada.</p>
+          <p class="empty-note" style="margin:0 0 10px;">Podem compor a comissão os ministros e os presbíteros representantes escolhidos na aba Presença, mesmo antes da chamada. <span style="color:var(--green); font-weight:600;">● Verde</span> = presente; <span style="color:var(--seal); font-weight:600;">● vermelho</span> = ausente ou ainda sem presença registrada.</p>
           <div style="display:flex; gap:8px; margin-bottom:10px;">
             <input style="font-size:12.5px;" placeholder="Nome da comissão (ex.: Comissão de Educação Teológica)" data-comissao-nome="${r.id}" value="${esc(comissaoNomeDraft[r.id] || "")}">
             <button class="btn btn-sm" data-comissao-criar="${r.id}">${icon("plus", 13)} Criar</button>
@@ -3378,7 +3447,29 @@
 
     /* -- pastores -- */
     function addPastor(){ if(!formPastor.nome.trim()) return; setSlice("pastores", [...pastores(), { id: uid(), ...formPastor, cpf: fmtCPF(formPastor.cpf) }]); formPastor = { nome:"", cpf:"", igreja:"", status:"Ativo", designacao:"Pastor Efetivo", campoAtuacao:"", agenciaMissionaria:"", cedidoPara:"" }; renderActiveTab(); }
-    async function removePastor(id){ if(await confirmModal("Excluir este pastor do cadastro?")) setSlice("pastores", pastores().filter(p => p.id !== id)); }
+    async function removePastor(id){
+      const p = pastores().find(x => x.id === id);
+      if (!p) return;
+      const resto = pastores().filter(x => x.id !== id);
+      // simula a exclusão para saber onde o nome continuaria aparecendo
+      const antes = STATE.pastores; STATE.pastores = resto;
+      const onde = ocorrenciasDoNome(p.nome);
+      STATE.pastores = antes;
+      const msg = `Excluir ${p.nome} do cadastro?` + (onde.length
+        ? `\n\nEle também será retirado de:\n• ${onde.join("\n• ")}\n\nReuniões em que esteve presente continuam como estão (histórico).`
+        : "");
+      if (!(await confirmModal(msg))) return;
+      setSlice("pastores", resto);
+      limparNome(p.nome);
+    }
+    async function limparOrfaos(){
+      const nomes = pastoresOrfaos();
+      if (!nomes.length) return;
+      const linhas = nomes.map(n => `${n}: ${ocorrenciasDoNome(n).join("; ")}`);
+      if (!(await confirmModal(`Retirar estes pastores excluídos dos lugares onde ainda aparecem?\n\n• ${linhas.join("\n• ")}\n\nReuniões em que estiveram presentes continuam como estão (histórico).`))) return;
+      nomes.forEach(limparNome);
+      renderActiveTab();
+    }
     function setStatusPastor(id, status){ setSlice("pastores", pastores().map(p => p.id === id ? { ...p, status } : p)); }
     function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", igreja:p.igreja, designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
     function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? { ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) } : p)); }
@@ -3434,7 +3525,13 @@
 
     function renderPastores(container){
       const list = pastores(); const igr = igrejas();
+      const orfaos = pastoresOrfaos();
       container.innerHTML = `
+        ${orfaos.length ? `
+        <div class="row-card" style="background:var(--seal-soft); border-color:var(--seal); margin-bottom:12px; gap:10px;">
+          <span style="font-size:12.5px; color:var(--seal);">Pastores excluídos que ainda aparecem em reuniões ou órgãos: <b>${orfaos.map(esc).join(", ")}</b></span>
+          <button class="btn btn-sm" id="p-limpar-orfaos" style="flex-shrink:0;">Retirar</button>
+        </div>` : ""}
         <div style="margin-bottom:14px;">
           <div style="display:grid; grid-template-columns:2.4fr 130px 1.2fr 0.9fr 1.2fr auto; gap:8px;">
             <input placeholder="Nome do pastor (ex.: Rev. Fulano de Tal)" id="p-nome" value="${esc(formPastor.nome)}">
@@ -3485,6 +3582,8 @@
         </div>
       `;
       container.querySelector("#p-nome").addEventListener("input", e => formPastor.nome = e.target.value);
+      const btnOrfaos = container.querySelector("#p-limpar-orfaos");
+      if (btnOrfaos) btnOrfaos.addEventListener("click", limparOrfaos);
       container.querySelector("#p-cpf").addEventListener("input", e => formPastor.cpf = e.target.value);
       container.querySelector("#p-igreja").addEventListener("change", e => formPastor.igreja = e.target.value);
       container.querySelector("#p-status").addEventListener("change", e => formPastor.status = e.target.value);
