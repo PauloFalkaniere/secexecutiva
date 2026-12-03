@@ -1384,6 +1384,11 @@
     if (d.length !== 11) return String(v || "").trim();
     return `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}`;
   }
+  function fmtCNPJ(v){
+    const d = String(v || "").replace(/\D/g, "").slice(0, 14);
+    if (d.length !== 14) return String(v || "").trim();
+    return `${d.slice(0,2)}.${d.slice(2,5)}.${d.slice(5,8)}/${d.slice(8,12)}-${d.slice(12)}`;
+  }
   function cpfValido(v){
     const d = String(v || "").replace(/\D/g, "");
     if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return false;
@@ -2700,30 +2705,75 @@
       `, { watermark: true });
     }
 
-    /* Lista de assinaturas: só os presentes, uma folha por dia da
-       reunião (cada dia tem a sua chamada). CPF vem do cadastro; quem não
-       tem CPF cadastrado fica com o campo em branco para preencher à mão. */
-    async function printAssinaturas(r){
-      const ordemGrupo = id => { const i = GRUPOS_REUNIAO.findIndex(g => g.id === id); return i < 0 ? 99 : i; };
-      const grupoLabel = m => { const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo); return g ? (g.categoria ? g.label : g.label.replace(/\s*\(.*\)$/, "")) : m.grupo; };
-      const dias = diasDaReuniao(r);
-      const folhas = dias.map(d => ({ dia: d, presentes: r.membros
-        .filter(m => presencaNoDia(m, d) === "Presente")
-        .sort((a, b) => ordemGrupo(a.grupo) - ordemGrupo(b.grupo) || a.nome.localeCompare(b.nome, "pt-BR")) }))
-        .filter(f => f.presentes.length);
-      if (!folhas.length){ await alertModal("Ninguém está marcado como presente nesta reunião. Faça a chamada antes de gerar a lista de assinaturas."); return; }
-      const igrejaDe = m => { const ig = m.igrejaId ? (STATE.igrejas || []).find(i => i.id === m.igrejaId) : null; return ig ? ig.nome : ""; };
-      printDoc(`Lista de assinaturas — reunião de ${fmtPeriodoCurto(r)}`, folhas.map((f, fi) => `
-        <div ${fi ? 'style="page-break-before:always; break-before:page;"' : ""}>
-          ${fi ? `<h2 class="print-title" style="font-size:16px; margin:0 0 8px;">Lista de assinaturas — reunião de ${esc(fmtPeriodoCurto(r))}</h2>` : ""}
-          ${r.tipo ? `<p style="font-size:12px;margin:${fi ? 0 : -8}px 0 4px;"><b>${esc(r.tipo)}</b></p>` : ""}
-          ${dias.length > 1 ? `<p style="font-size:12.5px;margin:0 0 4px;"><b>${esc(fmtDiaSemana(f.dia))}</b></p>` : ""}
-          ${r.local ? `<p style="font-size:12px;color:#6B6350;margin:0 0 12px;">${esc(r.local)}</p>` : ""}
-          <table class="print-table print-assinaturas">
-            <thead><tr><th style="width:26px;">Nº</th><th>Nome</th><th>Categoria / Igreja</th><th style="width:118px;">CPF</th><th style="width:34%;">Assinatura</th></tr></thead>
-            <tbody>${f.presentes.map((m, i) => `<tr><td>${i + 1}</td><td>${esc(m.nome)}</td><td>${esc(igrejaDe(m) || grupoLabel(m))}</td><td>${esc(cpfDoMembro(m))}</td><td></td></tr>`).join("")}</tbody>
-          </table>
-        </div>`).join(""), { watermark: true });
+    /* Lista de presença para assinatura, no formato do modelo do
+       presbitério: cabeçalho institucional e três listas, cada uma
+       começando numa página — PASTORES (nome + CPF), IGREJAS (igreja +
+       CNPJ + presbítero representante escolhido na chamada + CPF) e
+       VISITANTES (os avulsos da chamada + linhas em branco). Sai com
+       todos da chamada, não só os presentes: a folha é assinada na
+       chegada. O cabeçalho fica no <thead> para repetir em cada página. */
+    function printAssinaturas(r){
+      const cfg = STATE.config || {};
+      const igrejasCad = STATE.igrejas || [];
+      const porNome = (a, b) => a.nome.localeCompare(b.nome, "pt-BR");
+      const dd = n => String(n).padStart(2, "0");
+      const cpfLinha = cpf => `CPF nº: ${cpf ? esc(cpf) : "<span class=\"lp-blank\"></span>"}`;
+      const presb = nome => /^(presb\.?|pb\.?|presbítero)\s/i.test(nome) ? nome : `Presb. ${nome}`;
+      const nDias = diasDaReuniao(r).length;
+      const titulo = `${(r.tipo || "Reunião").toUpperCase()}${cfg.nomePresbiterio ? ` DO ${cfg.nomePresbiterio.toUpperCase()}` : ""}`;
+      const realizada = `realizada ${nDias > 1 ? "nos dias" : "no dia"} ${fmtPeriodoExtenso(r)}${r.local ? ` — ${r.local}` : ""}`;
+      const cabecalho = `
+        <div class="lp-head">
+          ${cfg.logoDataUrl ? `<img class="lp-logo" src="${safeImg(cfg.logoDataUrl)}" alt="">` : `<span class="lp-logo"></span>`}
+          <div class="lp-head-txt">
+            <div>IGREJA PRESBITERIANA DO BRASIL</div>
+            ${cfg.nomeSinodo ? `<div>${esc(cfg.nomeSinodo.toUpperCase())}</div>` : ""}
+            <div><b>${esc((cfg.nomePresbiterio || "").toUpperCase())}</b></div>
+            ${cfg.endereco ? `<div><i>${esc(cfg.endereco)}</i></div>` : ""}
+            ${cfg.cnpj ? `<div><i>CNPJ: ${esc(cfg.cnpj)}</i></div>` : ""}
+          </div>
+          <span class="lp-logo"></span>
+        </div>
+        <div class="lp-reuniao"><b>${esc(titulo)}</b><br><i>${esc(realizada)}</i></div>`;
+      const tabela = (rotulo, linhas, brancas, numerados = linhas.length) => `
+        <table class="lp-table">
+          <thead>
+            <tr><td colspan="3" class="lp-th-head">${cabecalho}</td></tr>
+            <tr><th colspan="3" class="lp-titulo">LISTA DE PRESENÇA</th></tr>
+            <tr><th style="width:7%;">Nº</th><th style="width:56%;">${esc(rotulo)}</th><th>ASSINATURA</th></tr>
+          </thead>
+          <tbody>
+            ${linhas.map((html, i) => `<tr><td class="lp-num">${i < numerados ? dd(i + 1) : ""}</td><td>${html}</td><td></td></tr>`).join("")}
+            ${Array.from({ length: brancas }, () => `<tr class="lp-vazia"><td></td><td></td><td></td></tr>`).join("")}
+          </tbody>
+        </table>`;
+
+      const pastores = r.membros.filter(m => m.grupo === "Ministros").sort(porNome)
+        .map(m => `<b>${esc(m.nome)}</b><br>${cpfLinha(cpfDoMembro(m))}`);
+      const igrejas = r.membros.filter(m => m.grupo === "Igrejas")
+        .map(m => ({ m, ig: igrejasCad.find(i => i.id === m.igrejaId) }))
+        .sort((a, b) => ((a.ig && a.ig.nome) || a.m.nome).localeCompare((b.ig && b.ig.nome) || b.m.nome, "pt-BR"))
+        .map(({ m, ig }) => {
+          const temRep = ig && m.nome && m.nome !== ig.nome;
+          return `<b>${esc(ig ? ig.nome : m.nome)}</b><br>`
+            + `CNPJ nº: ${ig && ig.cnpj ? esc(ig.cnpj) : '<span class="lp-blank"></span>'}<br>`
+            + `<b>Representante</b>: ${temRep ? esc(presb(m.nome)) : '<span class="lp-blank lp-blank-lg"></span>'}<br>`
+            + cpfLinha(temRep ? cpfDoMembro(m) : "");
+        });
+      const outros = r.membros.filter(m => ["ExOfficio", "Correspondentes", "Visitantes"].includes(m.grupo)).sort(porNome)
+        .map(m => { const g = GRUPOS_REUNIAO.find(x => x.id === m.grupo); return `Nome: <b>${esc(m.nome)}</b>${m.grupo !== "Visitantes" ? ` <i>(${esc(g ? g.rotulo : "")})</i>` : ""}<br>Igreja:<br>Concílio:`; });
+      const linhaVisitante = "Nome:<br>Igreja:<br>Concílio:";
+      const visitantes = [...outros, ...Array.from({ length: Math.max(12 - outros.length, 4) }, () => linhaVisitante)];
+
+      const area = document.getElementById("print-area");
+      area.innerHTML = `<div class="print-page lp">
+        ${tabela("MEMBROS (PASTORES)", pastores, 2)}
+        <div class="lp-quebra"></div>
+        ${tabela("MEMBROS (IGREJAS)", igrejas, 2)}
+        <div class="lp-quebra"></div>
+        ${tabela(outros.some(x => !/Visitante/.test(x)) && r.membros.some(m => m.grupo === "ExOfficio" || m.grupo === "Correspondentes") ? "VISITANTES E DEMAIS MEMBROS" : "VISITANTES", visitantes, 0, outros.length)}
+      </div>`;
+      window.print();
     }
 
     function membrosEfetivosPresentes(r){
@@ -3184,7 +3234,7 @@
               <span style="font-size:12px; color:var(--muted);">${presentes}/${r.membros.length} presentes${nDias > 1 ? " (em algum dia)" : ""}</span>
               <button class="btn-icon" data-baixar-etiquetas-r="${r.id}" title="Baixar etiquetas de presença em PDF">${icon("download", 14)}</button>
               <button class="btn-icon" data-print-badges-r="${r.id}" title="Ver e imprimir etiquetas de presença (para a carteira)">${icon("tag", 14)}</button>
-              <button class="btn-icon" data-assinaturas-r="${r.id}" title="Lista de assinaturas dos presentes (com CPF)">${icon("pencil", 14)}</button>
+              <button class="btn-icon" data-assinaturas-r="${r.id}" title="Lista de presença para assinatura (pastores, igrejas e visitantes)">${icon("pencil", 14)}</button>
               <button class="btn-icon" data-print-r="${r.id}" title="Imprimir lista de presença">${icon("printer", 14)}</button>
               <button class="btn-icon" data-remove-r="${r.id}" title="Excluir">${icon("trash", 14)}</button>
             </div>
@@ -3481,7 +3531,7 @@
 
     let formPastor = { nome: "", cpf: "", igreja: "", status: "Ativo", designacao: "Pastor Efetivo", campoAtuacao: "", agenciaMissionaria: "", cedidoPara: "" };
     let editingPastorId = null, editDraftPastor = {};
-    let formIgreja = { nome: "", cidade: "" };
+    let formIgreja = { nome: "", cidade: "", cnpj: "" };
     let editingIgrejaId = null, editDraftIgreja = {};
     let expandedIgrejaId = null;
     const suplenteDraft = {};
@@ -3527,10 +3577,10 @@
     // é derivado do cadastro de ministros — os pastores efetivos vinculados
     // àquela igreja (campo "igreja" do pastor + designação "Pastor Efetivo").
     function pastoresEfetivosDaIgreja(nomeIgreja){ return pastores().filter(p => p.igreja === nomeIgreja && (p.designacao || "Pastor Efetivo") === "Pastor Efetivo"); }
-    function addIgreja(){ if(!formIgreja.nome.trim()) return; setSlice("igrejas", [...igrejas(), { id: uid(), representante: "", suplentes: [], ...formIgreja }]); formIgreja = { nome:"", cidade:"" }; renderActiveTab(); }
+    function addIgreja(){ if(!formIgreja.nome.trim()) return; setSlice("igrejas", [...igrejas(), { id: uid(), representante: "", suplentes: [], ...formIgreja, cnpj: fmtCNPJ(formIgreja.cnpj) }]); formIgreja = { nome:"", cidade:"", cnpj:"" }; renderActiveTab(); }
     async function removeIgreja(id){ if(await confirmModal("Excluir esta igreja do cadastro?")) setSlice("igrejas", igrejas().filter(i => i.id !== id)); }
-    function startEditIgreja(i){ editingIgrejaId = i.id; editDraftIgreja = { nome:i.nome, cidade:i.cidade }; renderActiveTab(); }
-    function saveEditIgreja(){ const id = editingIgrejaId; editingIgrejaId = null; setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, ...editDraftIgreja } : i)); }
+    function startEditIgreja(i){ editingIgrejaId = i.id; editDraftIgreja = { nome:i.nome, cidade:i.cidade, cnpj:i.cnpj||"" }; renderActiveTab(); }
+    function saveEditIgreja(){ const id = editingIgrejaId; editingIgrejaId = null; setSlice("igrejas", igrejas().map(i => i.id === id ? { ...i, ...editDraftIgreja, cnpj: fmtCNPJ(editDraftIgreja.cnpj) } : i)); }
     function cancelEditIgreja(){ editingIgrejaId = null; renderActiveTab(); }
     function setCpfPresbitero(id, nome, cpf){
       if (!nome) return;
@@ -3658,9 +3708,10 @@
     function renderIgrejas(container){
       const list = igrejas(); const past = pastores();
       container.innerHTML = `
-        <div style="display:grid; grid-template-columns:2fr 1fr auto; gap:8px; margin-bottom:14px;">
+        <div style="display:grid; grid-template-columns:2fr 1fr 170px auto; gap:8px; margin-bottom:14px;">
           <input placeholder="Nome da igreja (ex.: IP de...)" id="i-nome" value="${esc(formIgreja.nome)}">
           <input placeholder="Cidade" id="i-cidade" value="${esc(formIgreja.cidade)}">
+          <input placeholder="CNPJ" id="i-cnpj" inputmode="numeric" value="${esc(formIgreja.cnpj)}">
           <button class="btn btn-primary" id="i-add">${icon("plus", 14)} Cadastrar</button>
         </div>
         <p class="section-sub" style="margin:-8px 0 14px;">O pastor responsável é definido no cadastro de Pastores (campo "Igreja em que atua" + designação "Pastor Efetivo") — não é preciso informar aqui.</p>
@@ -3670,10 +3721,11 @@
             const efetivos = pastoresEfetivosDaIgreja(i.nome).map(p => p.nome);
             const auxiliares = past.filter(p => p.igreja === i.nome && p.designacao === "Pastor Auxiliar").map(p => p.nome);
             if (editingIgrejaId === i.id) return `
-            <div class="row-card" style="display:grid; grid-template-columns:26px 1.6fr 1fr auto; align-items:center; gap:8px;">
+            <div class="row-card" style="display:grid; grid-template-columns:26px 1.6fr 1fr 170px auto; align-items:center; gap:8px;">
               <span style="color:var(--muted); font-size:12px;">${String(idx+1).padStart(2,"0")}</span>
               <input data-edit-field="nome" value="${esc(editDraftIgreja.nome)}">
               <input data-edit-field="cidade" value="${esc(editDraftIgreja.cidade)}">
+              <input data-edit-field="cnpj" placeholder="CNPJ" value="${esc(editDraftIgreja.cnpj)}">
               <span style="display:flex; gap:4px;">
                 <button class="btn-icon" id="i-save-${i.id}" title="Salvar">${icon("check", 15)}</button>
                 <button class="btn-icon" id="i-cancel-${i.id}" title="Cancelar">${icon("x", 15)}</button>
@@ -3689,6 +3741,7 @@
                   <span style="color:var(--muted); font-size:12px;">${String(idx+1).padStart(2,"0")}</span>
                   <span>${esc(i.nome)}</span>
                   <span style="color:var(--muted); font-size:12px;">${esc(i.cidade) || "—"}</span>
+                  <span style="color:var(--muted); font-size:11.5px;">${i.cnpj ? `CNPJ ${esc(i.cnpj)}` : "sem CNPJ"}</span>
                 </div>
                 <span style="display:flex; align-items:center; gap:10px; flex-shrink:0;">
                   <span style="color:var(--muted); font-size:12px;">${efetivos.length ? esc(efetivos.join(", ")) : "sem pastor efetivo vinculado"}</span>
@@ -3728,6 +3781,7 @@
       `;
       container.querySelector("#i-nome").addEventListener("input", e => formIgreja.nome = e.target.value);
       container.querySelector("#i-cidade").addEventListener("input", e => formIgreja.cidade = e.target.value);
+      container.querySelector("#i-cnpj").addEventListener("input", e => formIgreja.cnpj = e.target.value);
       container.querySelector("#i-add").addEventListener("click", addIgreja);
       container.querySelectorAll("[data-remove-igreja]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); removeIgreja(el.getAttribute("data-remove-igreja")); }));
       container.querySelectorAll("[data-edit-igreja]").forEach(el => el.addEventListener("click", e => { e.stopPropagation(); startEditIgreja(list.find(i => i.id === el.getAttribute("data-edit-igreja"))); }));
@@ -3759,6 +3813,7 @@
         const row = container.querySelector(`#i-save-${i.id}`).closest(".row-card");
         row.querySelector('[data-edit-field="nome"]').addEventListener("input", e => editDraftIgreja.nome = e.target.value);
         row.querySelector('[data-edit-field="cidade"]').addEventListener("input", e => editDraftIgreja.cidade = e.target.value);
+        row.querySelector('[data-edit-field="cnpj"]').addEventListener("input", e => editDraftIgreja.cnpj = e.target.value);
         container.querySelector(`#i-save-${i.id}`).addEventListener("click", saveEditIgreja);
         container.querySelector(`#i-cancel-${i.id}`).addEventListener("click", cancelEditIgreja);
       });
@@ -3894,7 +3949,7 @@
 
     function renderGeral(container){
       const c = cfg();
-      if (!draft) draft = { nomePresbiterio: c.nomePresbiterio, sigla: c.sigla, infoAdicional: c.infoAdicional, logoDataUrl: c.logoDataUrl, secretarioNome: c.secretarioNome || "", secretarioCargo: c.secretarioCargo || "Secretário Executivo", nomeSinodo: c.nomeSinodo || "", siglaSinodo: c.siglaSinodo || "" };
+      if (!draft) draft = { nomePresbiterio: c.nomePresbiterio, sigla: c.sigla, infoAdicional: c.infoAdicional, logoDataUrl: c.logoDataUrl, secretarioNome: c.secretarioNome || "", secretarioCargo: c.secretarioCargo || "Secretário Executivo", nomeSinodo: c.nomeSinodo || "", siglaSinodo: c.siglaSinodo || "", endereco: c.endereco || "", cnpj: c.cnpj || "" };
 
       container.innerHTML = `
         <p class="section-sub" style="margin:-4px 0 14px;">Identidade do presbitério usada no cabeçalho, nas impressões e na marca d'água das etiquetas de presença.</p>
@@ -3966,6 +4021,17 @@
           </div>
         </div>
 
+        <div style="display:grid; grid-template-columns:1.6fr 200px; gap:12px; margin-top:14px;">
+          <div>
+            <label class="field-label">Endereço do presbitério (cabeçalho da lista de presença)</label>
+            <input id="cfg-endereco" value="${esc(draft.endereco)}" placeholder="Rua, número - bairro, cidade - UF, CEP">
+          </div>
+          <div>
+            <label class="field-label">CNPJ do presbitério</label>
+            <input id="cfg-cnpj" value="${esc(draft.cnpj)}" placeholder="00.000.000/0000-00" inputmode="numeric">
+          </div>
+        </div>
+
         <div style="margin-top:14px;">
           <label class="field-label">Informações adicionais</label>
           <textarea id="cfg-info" placeholder="Endereço, contato, etc.">${esc(draft.infoAdicional)}</textarea>
@@ -3981,6 +4047,8 @@
       container.querySelector("#cfg-sinodo-nome").addEventListener("input", e => draft.nomeSinodo = e.target.value);
       container.querySelector("#cfg-sinodo-sigla").addEventListener("input", e => draft.siglaSinodo = e.target.value);
       container.querySelector("#cfg-info").addEventListener("input", e => draft.infoAdicional = e.target.value);
+      container.querySelector("#cfg-endereco").addEventListener("input", e => draft.endereco = e.target.value);
+      container.querySelector("#cfg-cnpj").addEventListener("input", e => draft.cnpj = e.target.value);
       container.querySelector("#cfg-secretario-nome").addEventListener("input", e => draft.secretarioNome = e.target.value);
       container.querySelector("#cfg-secretario-cargo").addEventListener("input", e => draft.secretarioCargo = e.target.value);
       container.querySelector("#cfg-logo-file").addEventListener("change", e => onLogoFile(e.target.files[0]));
