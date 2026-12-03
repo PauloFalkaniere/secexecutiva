@@ -1451,6 +1451,37 @@
     setSlice("comissoesPermanentes", (STATE.comissoesPermanentes || []).map(semNome));
     setSlice("comissoesEspeciais", (STATE.comissoesEspeciais || []).map(semNome));
   }
+  /* Renomear uma pessoa: tudo no sistema guarda o NOME (não o id), então
+     o nome novo precisa substituir o antigo em todo lugar — inclusive no
+     histórico das reuniões (é a mesma pessoa; as etiquetas buscam pelo
+     nome). Sem isso o nome antigo vira "pastor excluído". Grava só as
+     fatias que mudaram. */
+  function renomearPessoa(antigo, novo){
+    if (!antigo || !novo || antigo === novo) return;
+    const t = x => x === antigo ? novo : x;
+    const lista = arr => [...new Set((arr || []).map(t))];
+    const comissao = c => ({ ...c, membros: lista(c.membros), relator: t(c.relator), subrelator: t(c.subrelator) });
+    const comNome = arr => (arr || []).map(x => x.nome === antigo ? { ...x, nome: novo } : x);
+    const gravar = (key, valor) => { if (JSON.stringify(valor) !== JSON.stringify(STATE[key])) setSlice(key, valor); };
+    gravar("reunioes", (STATE.reunioes || []).map(r => ({
+      ...r,
+      membros: (r.membros || []).map(m => m.nome === antigo && m.grupo === "Ministros" ? { ...m, nome: novo } : m),
+      comissoes: (r.comissoes || []).map(comissao),
+      eleicoes: comNome(r.eleicoes),
+      nomeacoes: comNome(r.nomeacoes),
+      designacoes: comNome(r.designacoes),
+      registros: comNome(r.registros),
+    })));
+    ["comissaoExecutiva", "conselhoFiscal", "delegadosSinodo", "delegadosSupremo"].forEach(k => gravar(k, comNome(STATE[k])));
+    const cg = STATE.comiteGestor || { membro1: "", membro2: "" };
+    gravar("comiteGestor", { ...cg, membro1: t(cg.membro1), membro2: t(cg.membro2) });
+    gravar("secretariasCausas", (STATE.secretariasCausas || []).map(x => ({ ...x, responsavel: t(x.responsavel) })));
+    gravar("comissoesPermanentes", (STATE.comissoesPermanentes || []).map(comissao));
+    gravar("comissoesEspeciais", (STATE.comissoesEspeciais || []).map(comissao));
+    gravar("candidatos", (STATE.candidatos || []).map(c => c.tutor === antigo ? { ...c, tutor: novo } : c));
+    gravar("tarefas", (STATE.tarefas || []).map(x => x.responsavel === antigo ? { ...x, responsavel: novo } : x));
+    if (STATE.config && STATE.config.secretarioNome === antigo) gravar("config", { ...STATE.config, secretarioNome: novo });
+  }
   /* Pastores já excluídos (antes desta limpeza existir) que ficaram
      pendurados na chamada de alguma reunião. */
   function pastoresOrfaos(){
@@ -3859,7 +3890,32 @@
       setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, status, statusDesde: p.status === status ? p.statusDesde : "" }) : p));
     }
     function startEditPastor(p){ editingPastorId = p.id; editDraftPastor = { nome:p.nome, cpf:p.cpf||"", status:p.status||"Ativo", statusDesde:p.statusDesde||"", igrejas:igrejasDoPastor(p).slice(), designacao:p.designacao||"Pastor Efetivo", campoAtuacao:p.campoAtuacao||"", agenciaMissionaria:p.agenciaMissionaria||"", cedidoPara:p.cedidoPara||"" }; renderActiveTab(); }
-    function saveEditPastor(){ const id = editingPastorId; editingPastorId = null; setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, ...editDraftPastor, cpf: fmtCPF(editDraftPastor.cpf) }) : p)); }
+    /* Trocar o nome só renomeia: o nome novo vai para chamadas,
+       comissões, órgãos e histórico (renomearPessoa). */
+    async function saveEditPastor(){
+      const id = editingPastorId;
+      const atual = pastores().find(p => p.id === id);
+      if (!atual) return;
+      const novo = (editDraftPastor.nome || "").trim();
+      if (!novo){ await alertModal("O nome do pastor não pode ficar vazio."); return; }
+      if (novo !== atual.nome && pastores().some(p => p.id !== id && p.nome === novo)){
+        await alertModal(`Já existe um pastor cadastrado com o nome "${novo}". Como reuniões e comissões são ligadas pelo nome, dois pastores com o mesmo nome se misturariam. Use um nome diferente (ex.: com o sobrenome completo).`);
+        return;
+      }
+      editingPastorId = null;
+      // setSlice atualiza o estado na hora; a gravação segue em paralelo
+      setSlice("pastores", pastores().map(p => p.id === id ? camposDoStatus({ ...p, ...editDraftPastor, nome: novo, cpf: fmtCPF(editDraftPastor.cpf) }) : p));
+      renomearPessoa(atual.nome, novo);
+      renderActiveTab();
+    }
+    /* Pastor renomeado antes da correção acima: o nome antigo ficou nas
+       reuniões e aparece como "excluído". Religa ao pastor certo. */
+    async function religarOrfao(orfao, nomeAtual){
+      if (!orfao || !nomeAtual) return;
+      if (!(await confirmModal(`"${orfao}" é o mesmo pastor que "${nomeAtual}"?\n\nO nome antigo será trocado por "${nomeAtual}" em todas as reuniões, comissões e órgãos. Nada é apagado.`))){ renderActiveTab(); return; }
+      renomearPessoa(orfao, nomeAtual);
+      renderActiveTab();
+    }
     function cancelEditPastor(){ editingPastorId = null; renderActiveTab(); }
 
     /* -- igrejas -- */
@@ -3975,8 +4031,12 @@
       container.innerHTML = `
         ${orfaos.length ? `
         <div class="row-card" style="background:var(--seal-soft); border-color:var(--seal); margin-bottom:12px; gap:10px;">
-          <span style="font-size:12.5px; color:var(--seal);">Pastores excluídos que ainda aparecem em reuniões ou órgãos: <b>${orfaos.map(esc).join(", ")}</b></span>
-          <button class="btn btn-sm" id="p-limpar-orfaos" style="flex-shrink:0;">Retirar</button>
+          <span style="font-size:12.5px; color:var(--seal); display:flex; flex-direction:column; gap:6px;">
+            <span>Nomes que aparecem em reuniões ou órgãos, mas não estão no cadastro: <b>${orfaos.map(esc).join(", ")}</b></span>
+            <span style="color:var(--ink-soft);">Se algum deles é um pastor que só mudou de nome, escolha quem ele é agora. Se foi excluído de verdade, use "Retirar".</span>
+            ${orfaos.map(o => `<span style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><b>${esc(o)}</b> é o mesmo que <select style="width:auto; padding:4px 6px;" data-religar-orfao="${esc(o)}"><option value="">escolha o pastor…</option>${list.map(p => `<option value="${esc(p.nome)}">${esc(p.nome)}</option>`).join("")}</select></span>`).join("")}
+          </span>
+          <button class="btn btn-sm" id="p-limpar-orfaos" style="flex-shrink:0; align-self:flex-start;">Retirar</button>
         </div>` : ""}
         <div style="margin-bottom:14px;">
           <div style="display:grid; grid-template-columns:${STATUS_INFO[formPastor.status] && STATUS_INFO[formPastor.status].designacao ? "2.4fr 130px 0.9fr 1.2fr auto" : "2.4fr 130px 0.9fr auto"}; gap:8px;">
@@ -4049,6 +4109,7 @@
       container.querySelector("#p-nome").addEventListener("input", e => formPastor.nome = e.target.value);
       const btnOrfaos = container.querySelector("#p-limpar-orfaos");
       if (btnOrfaos) btnOrfaos.addEventListener("click", limparOrfaos);
+      container.querySelectorAll("[data-religar-orfao]").forEach(el => el.addEventListener("change", e => religarOrfao(el.getAttribute("data-religar-orfao"), e.target.value)));
       container.querySelector("#p-cpf").addEventListener("input", e => formPastor.cpf = e.target.value);
       container.querySelector("#p-status").addEventListener("change", e => { formPastor.status = e.target.value; formPastor.statusDesde = ""; renderActiveTab(); });
       bindDetalhesStatus(container, formPastor, "form");
