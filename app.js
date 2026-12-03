@@ -2511,8 +2511,25 @@
         return comPresencaGeral({ ...r, membros: r.membros.map(m => m.id === membroId ? { ...m, presencas: { ...(m.presencas || {}), [d]: presenca } } : m) });
       }));
     }
+    /* Troca do presbítero que representa a igreja na chamada: quem entra
+       assume o lugar de quem saiu nas comissões desta reunião (inclusive
+       como relator/sub-relator). Se quem entra já estava na comissão, o
+       antigo só sai, sem duplicar. */
     function setNomeMembro(reuniaoId, membroId, nome){
-      save(reunioes().map(r => r.id === reuniaoId ? { ...r, membros: r.membros.map(m => m.id === membroId ? { ...m, nome } : m) } : r));
+      save(reunioes().map(r => {
+        if (r.id !== reuniaoId) return r;
+        const antigo = (r.membros.find(m => m.id === membroId) || {}).nome;
+        const membros = r.membros.map(m => m.id === membroId ? { ...m, nome } : m);
+        if (!antigo || antigo === nome || membros.some(m => m.nome === antigo)) return { ...r, membros };
+        const troca = x => x === antigo ? nome : x;
+        const comissoes = (r.comissoes || []).map(c => ({
+          ...c,
+          membros: [...new Set(c.membros.map(troca))],
+          relator: troca(c.relator),
+          subrelator: troca(c.subrelator),
+        }));
+        return { ...r, membros, comissoes };
+      }));
     }
     async function removeReuniao(id){
       if (!(await confirmModal("Excluir esta reunião e sua lista de presença?"))) return;
