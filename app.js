@@ -2732,7 +2732,7 @@
             ${cfg.endereco ? `<div><i>${esc(cfg.endereco)}</i></div>` : ""}
             ${cfg.cnpj ? `<div><i>CNPJ: ${esc(cfg.cnpj)}</i></div>` : ""}
           </div>
-          <span class="lp-logo"></span>
+          <img class="lp-logo lp-logo-ipb" src="img/logo-ipb.png" alt="Igreja Presbiteriana do Brasil">
         </div>
         <div class="lp-reuniao"><b>${esc(titulo)}</b><br><i>${esc(realizada)}</i></div>`;
       const tabela = (rotulo, linhas, brancas, numerados = linhas.length) => `
