@@ -1858,7 +1858,20 @@
       const pendentes = tarefas.filter(t => t.status !== "Concluído");
       const atrasadas = pendentes.filter(t => t.prazo && t.prazo < hoje);
 
-      const ativos = pastores.filter(p => p.status === "Ativo").length;
+      /* Ministros do presbitério (sem transferidos), contados por status.
+         Só "Ativo" conta como ativo; Jubilado, Em licença e Em disciplina
+         têm quadro próprio; Sem campo e Cedido aparecem no subtexto. */
+      const ministros = pastoresAtivos();
+      const doStatus = st => ministros.filter(p => (p.status || "Ativo") === st).sort((a, b) => chavePessoa(a.nome || "").localeCompare(chavePessoa(b.nome || ""), "pt-BR"));
+      const ativos = doStatus("Ativo").length;
+      const semCampo = doStatus("Sem campo").length, cedidos = doStatus("Cedido").length;
+      const nomesResumo = l => l.length ? esc(l.slice(0, 3).map(p => p.nome).join(", ")) + (l.length > 3 ? ` +${l.length - 3}` : "") : "nenhum";
+      const quadroStatus = (st, rotulo, tone) => { const l = doStatus(st); return `
+            <div class="stat-tile ${l.length ? tone : ""}">
+              <div class="stat-num">${l.length}</div>
+              <div class="stat-label">${rotulo}</div>
+              <div class="stat-sub">${nomesResumo(l)}</div>
+            </div>`; };
 
       container.innerHTML = `
         <div class="section">
@@ -1888,10 +1901,13 @@
               <div class="stat-sub">${proxima ? esc(proxima.local || "local a definir") : (reunioes.length ? "sem reuniões futuras agendadas" : "nenhuma reunião cadastrada")}</div>
             </div>
             <div class="stat-tile tone-green">
-              <div class="stat-num">${ativos}<span style="font-size:14px;color:var(--muted);">/${pastores.length}</span></div>
+              <div class="stat-num">${ativos}<span style="font-size:14px;color:var(--muted);">/${ministros.length}</span></div>
               <div class="stat-label">Ministros ativos</div>
-              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)</div>
+              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)${semCampo || cedidos ? `<br>+ ${[semCampo ? semCampo + " sem campo" : "", cedidos ? cedidos + " cedido(s)" : ""].filter(Boolean).join(" · ")}` : ""}</div>
             </div>
+            ${quadroStatus("Jubilado", "Jubilados", "")}
+            ${quadroStatus("Em licença", "Em licença", "tone-gold")}
+            ${quadroStatus("Em disciplina", "Em disciplina", "tone-seal")}
           </div>
         </div>
 
