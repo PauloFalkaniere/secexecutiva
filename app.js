@@ -1353,7 +1353,7 @@
   const DESIGNACOES = ["Pastor Efetivo", "Pastor Auxiliar", "Pastor Evangelista", "Missionário", "Cedido"];
   const DESIGNACAO_INFO = {
     "Pastor Efetivo": { artigo: 'Art. 33, § 1º e Art. 34, "a"', igrejas: "varias" },
-    "Pastor Auxiliar": { artigo: 'Art. 33, § 2º', igrejas: "uma" },
+    "Pastor Auxiliar": { artigo: 'Art. 33, § 2º e Art. 34, "c"', igrejas: "uma" },
     "Pastor Evangelista": { artigo: 'Art. 33, § 3º e Art. 34, "d"', extraField: "campoAtuacao", extraLabel: "Campo de atuação", igrejas: "varias" },
     "Missionário": { artigo: 'Art. 33, § 4º e Art. 34, "e"', extraField: "agenciaMissionaria", extraLabel: "Congregação ou campo missionário", igrejas: "nenhuma" },
     "Cedido": { artigo: "Art. 37", extraField: "cedidoPara", extraLabel: "Instituição para a qual foi cedido" },
