@@ -1916,13 +1916,13 @@
       const atrasadas = pendentes.filter(t => t.prazo && t.prazo < hoje);
 
       /* Ministros do presbitério (sem transferidos), contados por status.
-         Ativo e Cedido contam como ativos; Jubilado, Em licença e Em
-         disciplina têm quadro próprio; Sem campo aparece no subtexto. */
+         Ativo, Cedido e Sem campo contam como ativos; Jubilado, Em licença
+         e Em disciplina têm quadro próprio. */
       const ministros = pastoresAtivos();
       const doStatus = st => ministros.filter(p => (p.status || "Ativo") === st).sort((a, b) => chavePessoa(a.nome || "").localeCompare(chavePessoa(b.nome || ""), "pt-BR"));
       const cedidos = doStatus("Cedido").length;
-      const ativos = doStatus("Ativo").length + cedidos;
       const semCampo = doStatus("Sem campo").length;
+      const ativos = doStatus("Ativo").length + cedidos + semCampo;
       const nomesResumo = l => l.length ? esc(l.slice(0, 3).map(p => p.nome).join(", ")) + (l.length > 3 ? ` +${l.length - 3}` : "") : "nenhum";
       const quadroStatus = (st, rotulo, tone) => { const l = doStatus(st); return `
             <div class="stat-tile ${l.length ? tone : ""}">
@@ -1961,7 +1961,7 @@
             <div class="stat-tile tone-green">
               <div class="stat-num">${ativos}<span style="font-size:14px;color:var(--muted);">/${ministros.length}</span></div>
               <div class="stat-label">Ministros ativos</div>
-              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)${cedidos ? `<br>inclui ${cedidos} cedido(s)` : ""}${semCampo ? `<br>+ ${semCampo} sem campo` : ""}</div>
+              <div class="stat-sub">${igrejas.length} igreja(s) · ${candidatos.length} candidato(s)${cedidos || semCampo ? `<br>inclui ${[cedidos ? cedidos + " cedido(s)" : "", semCampo ? semCampo + " sem campo" : ""].filter(Boolean).join(" · ")}` : ""}</div>
             </div>
             ${quadroStatus("Jubilado", "Jubilados", "")}
             ${quadroStatus("Em licença", "Em licença", "tone-gold")}
@@ -3494,6 +3494,46 @@
     ];
     function subAbasDa(r){ return SUB_REUNIAO.filter(s => !s.so || s.so(r)); }
 
+    /* Quórum do dia da chamada selecionado: só membros efetivos do
+       concílio (Art. 66, "a"): pastores (grupo Ministros) e igrejas
+       (presbítero representante). Visitantes, ex officio e
+       correspondentes não entram. Mostra também os votos necessários
+       para maioria absoluta e para 2/3 dos presentes. */
+    function quorumHtml(r){
+      const dia = diaAtual(r);
+      if (!dia) return "";
+      const conta = grupo => {
+        const l = r.membros.filter(m => m.grupo === grupo);
+        return { total: l.length, presentes: l.filter(m => presencaNoDia(m, dia) === "Presente").length };
+      };
+      const pas = conta("Ministros"), pb = conta("Igrejas");
+      const pres = pas.presentes + pb.presentes, total = pas.total + pb.total;
+      const maioria = pres ? Math.floor(pres / 2) + 1 : 0;
+      const doisTercos = pres ? Math.ceil(pres * 2 / 3) : 0;
+      const varios = diasDaReuniao(r).length > 1;
+      const bloco = (num, rotulo, sub) => `
+        <div style="display:flex; flex-direction:column; gap:1px; min-width:0;">
+          <span style="font-family:var(--mono); font-size:20px; font-weight:600; line-height:1.1; font-variant-numeric:tabular-nums;">${num}</span>
+          <span style="font-size:11.5px; color:var(--muted);">${rotulo}</span>
+          ${sub ? `<span style="font-size:11px; color:var(--ink-soft);">${sub}</span>` : ""}
+        </div>`;
+      const fora = n => n ? `${n} ausente${n > 1 ? "s" : ""}` : "todos presentes";
+      return `
+        <div class="quorum-box" style="margin-top:12px; padding:12px 14px; border:1px solid var(--line); border-left:4px solid var(--green); border-radius:6px; background:#fff;">
+          <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <b style="font-size:12px; letter-spacing:.04em; text-transform:uppercase; color:var(--ink);">Quórum${varios ? ` · ${esc(fmtDiaSemana(dia))}` : ""}</b>
+            <span style="font-size:11px; color:var(--muted);">Membros efetivos presentes na chamada${varios ? " deste dia" : ""}</span>
+          </div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:12px;">
+            ${bloco(`${pas.presentes}<span style="font-size:13px; color:var(--muted);">/${pas.total}</span>`, "Pastores presentes", fora(pas.total - pas.presentes))}
+            ${bloco(`${pb.presentes}<span style="font-size:13px; color:var(--muted);">/${pb.total}</span>`, "Presbíteros presentes", fora(pb.total - pb.presentes))}
+            ${bloco(`${pres}<span style="font-size:13px; color:var(--muted);">/${total}</span>`, "Total de presentes", "votantes")}
+            ${bloco(maioria, "Maioria absoluta", "votos para aprovar/eleger")}
+            ${bloco(doisTercos, "Dois terços", "votos necessários")}
+          </div>
+        </div>`;
+    }
+
     function reuniaoCard(r){
       const aberta = ativa === r.id;
       const presentes = r.membros.filter(m => presencaGeral(m, r) === "Presente").length;
@@ -3531,6 +3571,7 @@
             <div style="display:flex; gap:6px; margin-top:12px; flex-wrap:wrap;">
               ${abas.map(s => `<button class="btn btn-sm ${sub===s.id?"btn-primary":""}" data-subtab-r="${r.id}:${s.id}">${esc(s.label)}${contagem[s.id] ? ` (${contagem[s.id]})` : ""}</button>`).join("")}
             </div>
+            ${quorumHtml(r)}
             ${sub === "presenca" ? presencaHtml(r) : ""}
             ${sub === "justificativas" ? `<div style="margin-top:12px;">${justificativasHtml(r)}</div>` : ""}
             ${sub === "documentos" ? documentosHtml(r) : ""}
