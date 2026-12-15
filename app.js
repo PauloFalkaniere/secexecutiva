@@ -791,6 +791,63 @@
         partesAnteriores[chave] = pedacos.length;
       },
 
+      /* Lê só uma fatia, já remontada (usado para atualizar a tela
+         quando outra fonte, como o robô do protocolo, gravou algo). */
+      async lerFatia(chave){
+        const col = raiz().collection("dados");
+        const principal = await col.doc(chave).get();
+        if (!principal.exists) return undefined;
+        const info = principal.data();
+        const n = info.partes || 1;
+        let json = info.json || "";
+        for (let i = 1; i < n; i++){ const p = await col.doc(`${chave}__p${i}`).get(); json += (p.exists ? p.data().json : "") || ""; }
+        partesAnteriores[chave] = n;
+        return JSON.parse(json);
+      },
+      /* Altera uma fatia dentro de uma transação: lê a versão que está
+         no banco agora, aplica a alteração e grava. Se outra fonte (outra
+         aba, o robô do protocolo) gravar no meio, o Firestore repete a
+         transação com os dados novos, então nada se perde. O número do
+         protocolo sai daqui: contador em usuarios/{uid}/contadores/
+         {entrada|saida}-{ano}, nunca menor que o maior número da lista. */
+      async alterarFatiaTx(chave, fn, maiorNumeroDoAno){
+        const col = raiz().collection("dados");
+        const contCol = raiz().collection("contadores");
+        let partesNovas = 1;
+        const resultado = await db.runTransaction(async tx => {
+          const principal = await tx.get(col.doc(chave));
+          const info = principal.exists ? principal.data() : { json: "[]", partes: 1 };
+          const n = info.partes || 1;
+          let json = info.json || "";
+          for (let i = 1; i < n; i++){ const p = await tx.get(col.doc(`${chave}__p${i}`)); json += (p.exists ? p.data().json : "") || ""; }
+          const atual = JSON.parse(json || "[]") || [];
+          const contadores = {};
+          const ctx = {
+            async proximoNumero(tipo, ano, lista){
+              const id = `${tipo === "Saída" ? "saida" : "entrada"}-${ano}`;
+              const snap = await tx.get(contCol.doc(id));
+              const ultimo = snap.exists ? (snap.data().ultimo || 0) : 0;
+              const prox = Math.max(ultimo, maiorNumeroDoAno(lista, ano)) + 1;
+              contadores[id] = prox;
+              return `${String(prox).padStart(3, "0")}/${ano}`;
+            },
+          };
+          const novo = await fn(atual, ctx);
+          const texto = JSON.stringify(novo, (k, v) => k === "arquivo" ? undefined : v);
+          const pedacos = [];
+          for (let i = 0; i < texto.length || i === 0; i += FATIA_CHARS) pedacos.push(texto.slice(i, i + FATIA_CHARS));
+          const agora = new Date().toISOString();
+          tx.set(col.doc(chave), { json: pedacos[0], partes: pedacos.length, atualizadoEm: agora });
+          for (let i = 1; i < pedacos.length; i++) tx.set(col.doc(`${chave}__p${i}`), { json: pedacos[i] });
+          for (let i = pedacos.length; i < n; i++) tx.delete(col.doc(`${chave}__p${i}`));
+          for (const [id, ultimo] of Object.entries(contadores)) tx.set(contCol.doc(id), { ultimo, atualizadoEm: agora });
+          partesNovas = pedacos.length;
+          return novo;
+        });
+        partesAnteriores[chave] = partesNovas;
+        return resultado;
+      },
+
       async guardarArquivo(id, nome, blob){
         const bytes = new Uint8Array(await blob.arrayBuffer());
         const ref = raiz().collection("arquivos").doc(id);
@@ -1143,6 +1200,67 @@
     }
     renderSaveStatus();
   }
+
+  /* ============================================================
+     Listas de documentos do protocolo: cada alteração passa por uma
+     transação no banco (alterarFatiaTx), em fila, para que outra aba
+     ou o robô do protocolo nunca percam documentos nem repitam número.
+     A tela muda na hora com a versão local e depois recebe a versão
+     confirmada pelo banco.
+     ============================================================ */
+  function maiorNumeroDoAno(lista, ano){
+    return (lista || []).filter(d => (d.dataRecebimento || "").slice(0, 4) === ano).reduce((m, d) => {
+      const match = /^(\d+)\//.exec(d.numero || "");
+      return Math.max(m, match ? parseInt(match[1], 10) : 0);
+    }, 0);
+  }
+  const ctxLocal = {
+    async proximoNumero(tipo, ano, lista){ return `${String(maiorNumeroDoAno(lista, ano) + 1).padStart(3, "0")}/${ano}`; },
+  };
+  let filaListas = Promise.resolve();
+  async function alterarLista(key, fn){
+    const local = await fn(STATE[key] || [], ctxLocal);
+    STATE[key] = local;
+    renderActiveTab();
+    pendingSaves++;
+    saveState = { status: "saving", at: saveState.at }; renderSaveStatus();
+    const tarefa = filaListas.then(async () => {
+      let ok = true, confirmado = local;
+      if (CLOUD_ATIVO){
+        if (!CURRENT_USER || CARGA_FALHOU) ok = false;
+        else {
+          try{ confirmado = await nuvem.alterarFatiaTx(key, fn, maiorNumeroDoAno); }
+          catch(e){ console.warn("Falha ao salvar na nuvem", key, e); ok = false; }
+        }
+      } else {
+        ok = await dbSet(key, local);
+      }
+      pendingSaves--;
+      if (ok){
+        if (JSON.stringify(confirmado) !== JSON.stringify(STATE[key])){ STATE[key] = confirmado; renderActiveTab(); }
+        if (pendingSaves === 0) saveState = { status: "saved", at: new Date() };
+      } else if (CARGA_FALHOU){
+        showToast("Seus dados não foram carregados da nuvem, então nada foi salvo. Recarregue a página.", "error");
+      } else {
+        saveState = { status: "error", at: saveState.at };
+        showToast("Não foi possível salvar as alterações agora. Elas podem se perder ao recarregar a página.", "error");
+      }
+      renderSaveStatus();
+    });
+    filaListas = tarefa.catch(() => {});
+    return tarefa;
+  }
+  /* Ao voltar para a aba do sistema, busca as listas de documentos de
+     novo, para mostrar o que foi protocolado por fora (pelo robô). */
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState !== "visible" || !CLOUD_ATIVO || !CURRENT_USER || CARGA_FALHOU || pendingSaves > 0) return;
+    for (const key of ["documentosEntrada", "documentosSaida"]){
+      try{
+        const v = await nuvem.lerFatia(key);
+        if (v !== undefined && pendingSaves === 0 && JSON.stringify(v) !== JSON.stringify(STATE[key])){ STATE[key] = v; renderActiveTab(); }
+      }catch(e){ console.warn("Não foi possível atualizar", key, e); }
+    }
+  });
 
   /* ============================================================
      Login / cadastro (somente quando o Firebase está configurado)
@@ -2128,16 +2246,23 @@
     }
     function filtroAtivo(){ return !!(filtro.origem.trim() || filtro.ano || filtro.assunto.trim()); }
 
-    function update(doc){ const key = arrayKey(doc.tipo); setSlice(key, docsDe(doc.tipo).map(d => d.id === doc.id ? doc : d)); }
+    function update(doc){ alterarLista(arrayKey(doc.tipo), lista => lista.map(d => d.id === doc.id ? doc : d)); }
     async function remove(id){
       if(!(await confirmModal("Excluir este documento do protocolo?"))) return;
       const doc = docs().find(d => d.id === id);
       if (doc) apagarArquivosAnexos(doc.anexos);
-      setSlice(arrayKey(subTab), docs().filter(d => d.id !== id));
+      alterarLista(arrayKey(subTab), lista => lista.filter(d => d.id !== id));
     }
 
+    /* patch pode ser um objeto ou uma função que recebe o documento como
+       está no banco agora (para somar anexos sem perder os de outra fonte). */
     function logar(doc, texto, patch){
-      update({ ...doc, ...(patch || {}), historico: [...doc.historico, { data: todayISO(), texto }] });
+      const entrada = { data: todayISO(), texto };
+      alterarLista(arrayKey(doc.tipo), lista => lista.map(d => {
+        if (d.id !== doc.id) return d;
+        const p = typeof patch === "function" ? patch(d) : (patch || {});
+        return { ...d, ...p, historico: [...(d.historico || []), entrada] };
+      }));
     }
 
     /* Cada cadastro (Entrada/Saída) tem sua própria contagem de número, e
@@ -2147,23 +2272,16 @@
        apenas a quantidade de documentos) para nunca repetir um
        número depois de uma exclusão ou de uma importação com
        números não sequenciais. */
-    function proximoNumero(tipo, ano){
-      const doTipoAno = docsDe(tipo).filter(d => anoDoDoc(d) === ano);
-      const maior = doTipoAno.reduce((m, d) => {
-        const match = /^(\d+)\//.exec(d.numero || "");
-        const n = match ? parseInt(match[1], 10) : 0;
-        return Math.max(m, n);
-      }, 0);
-      return `${String(maior + 1).padStart(3, "0")}/${ano}`;
-    }
-
+    /* O número é gerado dentro da transação (alterarLista →
+       alterarFatiaTx), a partir do contador no banco. */
     function add(){
       if (!form.assunto.trim()) return;
       const dataRecebimento = todayISO();
-      const numero = proximoNumero(subTab, anoDoDoc({ dataRecebimento }));
-      const rot = rotulosPorTipo(subTab);
-      const novo = {
-        id: uid(), tipo: subTab, numero,
+      const ano = anoDoDoc({ dataRecebimento });
+      const tipo = subTab;
+      const rot = rotulosPorTipo(tipo);
+      const base = {
+        id: uid(), tipo,
         etapa: rot.isSaida ? "Enviado" : "Recebido",
         reuniaoId: "",
         ...(rot.isSaida ? {} : { comissaoId: "" }),
@@ -2173,7 +2291,10 @@
         dataRecebimento,
         assunto: form.assunto, origemNome: form.origemNome,
       };
-      setSlice(arrayKey(subTab), [novo, ...docs()]);
+      alterarLista(arrayKey(tipo), async (lista, ctx) => {
+        const numero = await ctx.proximoNumero(tipo, ano, lista);
+        return [{ ...base, numero }, ...lista];
+      });
       form = { assunto: "", origemNome: "" };
       renderActiveTab();
     }
@@ -2256,12 +2377,12 @@
       if (validos.length === 0) return;
       const nomes = validos.map(n => n.nome).join(", ");
       const doc2 = docs().find(d => d.id === doc.id) || doc;
-      logar(doc2, `${validos.length > 1 ? validos.length + " anexos adicionados" : "Anexo adicionado"}: ${nomes}`, { anexos: [...(doc2.anexos || []), ...validos] });
+      logar(doc2, `${validos.length > 1 ? validos.length + " anexos adicionados" : "Anexo adicionado"}: ${nomes}`, atual => ({ anexos: [...(atual.anexos || []), ...validos] }));
     }
     function removerAnexo(doc, anexoId){
       const anexo = (doc.anexos || []).find(a => a.id === anexoId);
       if (anexo) apagarArquivosAnexos([anexo]);
-      logar(doc, `Anexo removido: ${anexo ? anexo.nome : ""}`, { anexos: (doc.anexos || []).filter(a => a.id !== anexoId) });
+      logar(doc, `Anexo removido: ${anexo ? anexo.nome : ""}`, atual => ({ anexos: (atual.anexos || []).filter(a => a.id !== anexoId) }));
     }
 
     function printList(){
